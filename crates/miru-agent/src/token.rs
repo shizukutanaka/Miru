@@ -187,6 +187,10 @@ pub struct AgentToken {
 /// `AgentToken::issue` clamps any TTL above this to 15 minutes. The host UI
 /// should never offer a longer value in the first place; clamping is
 /// defense-in-depth for any path that calls `issue` directly.
+///
+/// `AgentToken::parse_and_verify` independently rejects tokens whose
+/// `exp - iat` exceeds this bound, so the cap holds on the verification
+/// side as well, not only at issuance.
 pub const MAX_TTL_SECS: u64 = 15 * 60;
 
 /// Tolerance for `iat` lying in the future, to absorb NTP jitter between the
@@ -253,6 +257,15 @@ impl AgentToken {
                 "malformed token: iat ({}) is after exp ({})",
                 payload.iat,
                 payload.exp
+            );
+        }
+
+        let ttl_secs = payload.exp.saturating_sub(payload.iat);
+        if ttl_secs > MAX_TTL_SECS {
+            bail!(
+                "token TTL exceeds maximum: {}s > {}s",
+                ttl_secs,
+                MAX_TTL_SECS
             );
         }
 
@@ -401,6 +414,58 @@ mod tests {
         );
 
         assert!(AgentToken::parse_and_verify(&new_s, &pk).is_err());
+    }
+
+    #[test]
+    fn ttl_above_max_rejected() {
+        let key = make_key();
+        let pk = key.verifying_key();
+
+        let mut token = AgentToken::issue(
+            &key,
+            "test",
+            Capability::assistant_default(),
+            std::time::Duration::from_secs(60),
+            None,
+        );
+        token.payload.iat = unix_now();
+        token.payload.exp = token.payload.iat + 3600;
+        let sig = key.sign(&canonical_payload_bytes(&token.payload));
+        let s = format!(
+            "miru-agent.{}.{}",
+            B64URL.encode(canonical_payload_bytes(&token.payload)),
+            B64URL.encode(sig.to_bytes()),
+        );
+
+        let err = match AgentToken::parse_and_verify(&s, &pk) {
+            Err(e) => e,
+            Ok(_) => panic!("token with TTL above MAX_TTL_SECS must be rejected"),
+        };
+        assert!(err.to_string().contains("TTL"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn ttl_at_max_accepted() {
+        let key = make_key();
+        let pk = key.verifying_key();
+
+        let mut token = AgentToken::issue(
+            &key,
+            "test",
+            Capability::assistant_default(),
+            std::time::Duration::from_secs(60),
+            None,
+        );
+        token.payload.iat = unix_now();
+        token.payload.exp = token.payload.iat + MAX_TTL_SECS;
+        let sig = key.sign(&canonical_payload_bytes(&token.payload));
+        let s = format!(
+            "miru-agent.{}.{}",
+            B64URL.encode(canonical_payload_bytes(&token.payload)),
+            B64URL.encode(sig.to_bytes()),
+        );
+
+        assert!(AgentToken::parse_and_verify(&s, &pk).is_ok());
     }
 
     #[test]
