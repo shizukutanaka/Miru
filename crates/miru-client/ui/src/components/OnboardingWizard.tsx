@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { storageGet, storageSet } from "../lib/storage";
 
 interface Props {
   fingerprint: string;
@@ -13,7 +14,7 @@ export function OnboardingWizard({ fingerprint, onComplete }: Props) {
   const [step, setStep] = useState<Step>("welcome");
 
   const finish = () => {
-    localStorage.setItem(STORAGE_KEY, "1");
+    storageSet(STORAGE_KEY, "1");
     onComplete();
   };
 
@@ -150,9 +151,5 @@ function isStepDone(current: Step, target: Step): boolean {
 
 /** Returns whether onboarding has already been seen by this user. */
 export function isOnboarded(): boolean {
-  try {
-    return localStorage.getItem(STORAGE_KEY) === "1";
-  } catch {
-    return false;
-  }
+  return storageGet(STORAGE_KEY) === "1";
 }
