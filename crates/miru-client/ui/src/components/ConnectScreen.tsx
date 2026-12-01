@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, LanPeer, TrustedPeer } from "../lib/tauri";
+import { storageGet, storageSet } from "../lib/storage";
 
 interface Props {
   onConnect: () => void;
@@ -8,7 +9,7 @@ interface Props {
 export function ConnectScreen({ onConnect }: Props) {
   const [deviceId, setDeviceId] = useState("");
   const [signalUrl, setSignalUrl] = useState(
-    localStorage.getItem("miru.signal") || "ws://localhost:21115/ws",
+    storageGet("miru.signal") || "ws://localhost:21115/ws",
   );
   const [error, setError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
@@ -40,7 +41,7 @@ export function ConnectScreen({ onConnect }: Props) {
       return;
     }
 
-    localStorage.setItem("miru.signal", signalUrl);
+    storageSet("miru.signal", signalUrl);
 
     try {
       await api.connect(id, signalUrl);
@@ -57,7 +58,7 @@ export function ConnectScreen({ onConnect }: Props) {
     setConnecting(true);
     const url = overrideSignal ?? signalUrl;
     if (overrideSignal) setSignalUrl(overrideSignal);
-    localStorage.setItem("miru.signal", url);
+    storageSet("miru.signal", url);
     try {
       await api.connect(targetId, url);
       onConnect();
