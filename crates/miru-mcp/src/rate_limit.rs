@@ -121,7 +121,7 @@ impl Bucket {
         // saturating the bucket at its burst size on the next line.
         let refilled = refilled_u128.min(u32::MAX as u128) as u32;
         if refilled > 0 {
-            self.tokens = (self.tokens + refilled).min(self.policy.burst);
+            self.tokens = self.tokens.saturating_add(refilled).min(self.policy.burst);
             self.last_refill += self.policy.refill_every * refilled;
         }
 
@@ -241,7 +241,32 @@ mod tests {
 
         // Wait 60ms more. With the fix, the 50ms carried + 60ms new = 110ms ≥ 100ms → +1 token.
         sleep(Duration::from_millis(70));
-        assert!(bucket.try_consume().is_ok(), "sub-token remainder must carry forward");
+        assert!(
+            bucket.try_consume().is_ok(),
+            "sub-token remainder must carry forward"
+        );
+    }
+
+    /// Regression: with an extremely small refill interval, the number of
+    /// accrued tokens can hit the u32::MAX clamp while the bucket already
+    /// holds tokens, overflowing the `tokens + refilled` addition (debug
+    /// panic / release wrap). The addition must saturate and the bucket must
+    /// cap at burst.
+    #[test]
+    fn refill_addition_saturates_at_burst() {
+        let mut bucket = Bucket::new(Policy {
+            burst: 10,
+            refill_every: Duration::from_nanos(1),
+            daily_max: 1000,
+        });
+        // Simulate 5s elapsed since last refill: 5e9 nanos / 1ns per token
+        // clamps refilled to u32::MAX, which previously overflowed the add.
+        bucket.last_refill = Instant::now() - Duration::from_secs(5);
+        assert!(bucket.try_consume().is_ok(), "must not panic or fail");
+        assert_eq!(
+            bucket.tokens, 9,
+            "bucket must cap at burst (10) then consume one token"
+        );
     }
 
     #[test]
