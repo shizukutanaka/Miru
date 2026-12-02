@@ -208,7 +208,8 @@ impl SignalClient {
         pub_addr: Option<String>,
         pub_port: Option<u16>,
     ) -> Result<()> {
-        let (signature, signed_at_sec) = self.sign_registration(&device_id.0);
+        let (signature, signed_at_sec) =
+            self.sign_registration(&device_id.0, pub_addr.as_deref(), pub_port)?;
         self.send(Msg::Register(Register {
             device_id: device_id.0.clone(),
             pubkey: self.identity_pubkey.clone(),
@@ -222,11 +223,16 @@ impl SignalClient {
 
     /// Build the Ed25519 signature for a Register message, if we have a signing key.
     /// Returns (signature_b64url, unix_seconds) or (None, None) if unsigned.
-    fn sign_registration(&self, device_id: &str) -> (Option<String>, Option<u64>) {
+    fn sign_registration(
+        &self,
+        device_id: &str,
+        pub_addr: Option<&str>,
+        pub_port: Option<u16>,
+    ) -> Result<(Option<String>, Option<u64>)> {
         use ed25519_dalek::Signer;
 
         let (Some(sk), Some(pk_bytes)) = (&self.signing_key, &self.identity_pubkey_bytes) else {
-            return (None, None);
+            return Ok((None, None));
         };
 
         let now = std::time::SystemTime::now()
@@ -234,15 +240,10 @@ impl SignalClient {
             .unwrap_or_default()
             .as_secs();
 
-        // blob = device_id_bytes || pubkey_bytes (32) || timestamp_le (8)
-        let mut blob = Vec::with_capacity(device_id.len() + 40);
-        blob.extend_from_slice(device_id.as_bytes());
-        blob.extend_from_slice(pk_bytes.as_ref());
-        blob.extend_from_slice(&now.to_le_bytes());
-
+        let blob = registration_signature_blob(device_id, pk_bytes, now, pub_addr, pub_port)?;
         let sig = sk.sign(&blob);
         let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes());
-        (Some(sig_b64), Some(now))
+        Ok((Some(sig_b64), Some(now)))
     }
 
     pub async fn request_connect(&self, target_id: &str, viewer_addr: &str) -> Result<()> {
@@ -264,6 +265,49 @@ impl SignalClient {
     pub async fn next_event(&mut self) -> Option<SignalEvent> {
         self.events.recv().await
     }
+}
+
+/// Canonical byte string covered by a Register signature.
+///
+/// Layout:
+/// `device_id || pubkey (32 bytes) || signed_at_sec (u64 LE) ||
+///  addr presence (u8) || [addr len (u32 LE) || addr UTF-8] ||
+///  port presence (u8) || [port (u16 LE)]`
+///
+/// The explicit presence bytes and length prefix keep optional fields
+/// unambiguous, so changing either advertised endpoint invalidates the signature.
+fn registration_signature_blob(
+    device_id: &str,
+    pubkey_bytes: &[u8; 32],
+    signed_at_sec: u64,
+    pub_addr: Option<&str>,
+    pub_port: Option<u16>,
+) -> Result<Vec<u8>> {
+    let addr_len = pub_addr.map_or(1, |addr| 1 + 4 + addr.len());
+    let port_len = if pub_port.is_some() { 3 } else { 1 };
+    let mut blob = Vec::with_capacity(device_id.len() + 40 + addr_len + port_len);
+
+    blob.extend_from_slice(device_id.as_bytes());
+    blob.extend_from_slice(pubkey_bytes);
+    blob.extend_from_slice(&signed_at_sec.to_le_bytes());
+
+    if let Some(addr) = pub_addr {
+        blob.push(1);
+        let len = u32::try_from(addr.len()).context("pub_addr too long to sign")?;
+        blob.extend_from_slice(&len.to_le_bytes());
+        blob.extend_from_slice(addr.as_bytes());
+    } else {
+        blob.push(0);
+    }
+
+    if let Some(port) = pub_port {
+        blob.push(1);
+        blob.extend_from_slice(&port.to_le_bytes());
+    } else {
+        blob.push(0);
+    }
+
+    Ok(blob)
 }
 
 /// Verify a signed Register message. Returns Err if signature is present but invalid.
@@ -305,15 +349,92 @@ pub fn verify_register_signature(reg: &miru_common::message::Register) -> Result
         .map_err(|_| anyhow::anyhow!("signature must be 64 bytes"))?;
     let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
 
-    // Reconstruct blob.
-    let mut blob = Vec::with_capacity(reg.device_id.len() + 40);
-    blob.extend_from_slice(reg.device_id.as_bytes());
-    blob.extend_from_slice(&pk_arr);
-    blob.extend_from_slice(&ts.to_le_bytes());
+    let blob = registration_signature_blob(
+        &reg.device_id,
+        &pk_arr,
+        ts,
+        reg.pub_addr.as_deref(),
+        reg.pub_port,
+    )?;
 
     // verify_strict rejects small-order pubkeys and non-canonical encodings.
     vk.verify_strict(&blob, &sig)
         .map_err(|_| anyhow::anyhow!("Register signature verification failed"))?;
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::Signer;
+    use miru_common::message::Register;
+
+    fn signed_register(pub_addr: Option<&str>, pub_port: Option<u16>) -> Result<Register> {
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let pubkey_bytes = signing_key.verifying_key().to_bytes();
+        let signed_at_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let blob = registration_signature_blob(
+            "device-under-test",
+            &pubkey_bytes,
+            signed_at_sec,
+            pub_addr,
+            pub_port,
+        )?;
+        let signature = signing_key.sign(&blob);
+
+        Ok(Register {
+            device_id: "device-under-test".to_string(),
+            pubkey: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pubkey_bytes),
+            pub_addr: pub_addr.map(str::to_string),
+            pub_port,
+            signature: Some(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            ),
+            signed_at_sec: Some(signed_at_sec),
+        })
+    }
+
+    #[test]
+    fn signed_register_with_addr_verifies() -> Result<()> {
+        let reg = signed_register(Some("203.0.113.10"), Some(40_000))?;
+        assert!(verify_register_signature(&reg)?);
+        Ok(())
+    }
+
+    #[test]
+    fn rewritten_pub_addr_fails_verification() -> Result<()> {
+        let mut reg = signed_register(Some("203.0.113.10"), Some(40_000))?;
+        reg.pub_addr = Some("198.51.100.20".to_string());
+        assert!(verify_register_signature(&reg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rewritten_pub_port_fails_verification() -> Result<()> {
+        let mut reg = signed_register(Some("203.0.113.10"), Some(40_000))?;
+        reg.pub_port = Some(40_001);
+        assert!(verify_register_signature(&reg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_pub_addr_fails_verification() -> Result<()> {
+        let mut reg = signed_register(Some("203.0.113.10"), Some(40_000))?;
+        reg.pub_addr = None;
+        assert!(verify_register_signature(&reg).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unsigned_register_still_returns_false() -> Result<()> {
+        let mut reg = signed_register(Some("203.0.113.10"), Some(40_000))?;
+        reg.signature = None;
+        reg.signed_at_sec = None;
+        assert!(!verify_register_signature(&reg)?);
+        Ok(())
+    }
 }
