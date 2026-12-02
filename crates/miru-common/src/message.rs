@@ -151,7 +151,8 @@ pub struct Register {
     /// None when behind symmetric NAT or when STUN failed.
     pub pub_addr: Option<String>,
     pub pub_port: Option<u16>,
-    /// Ed25519 signature over SHA-256(device_id || pubkey_bytes || signed_at_sec LE u64).
+    /// Ed25519 signature over the canonical concatenation of device_id, pubkey_bytes,
+    /// signed_at_sec (u64 LE), and the presence/length-prefixed pub_addr and pub_port.
     /// Present when the client has an identity key. Signal server MUST reject
     /// registrations where this field is present but the signature is invalid.
     /// Omitted by legacy clients (signal server logs a warning and accepts for now).
