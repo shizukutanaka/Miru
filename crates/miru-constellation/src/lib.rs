@@ -246,8 +246,12 @@ impl HandoffToken {
 
     pub fn verify(&self, constellation_pubkey: &VerifyingKey) -> Result<()> {
         use base64::{engine::general_purpose::STANDARD as B64, Engine};
-        if unix_now() > self.expires_at {
+        let now = unix_now();
+        if now > self.expires_at {
             bail!("handoff token expired");
+        }
+        if self.expires_at > now.saturating_add(MAX_HANDOFF_TTL_SECS) {
+            bail!("handoff token TTL exceeds maximum");
         }
         let mut blob = Vec::with_capacity(56); // 3×16 (UUIDs) + 8 (expires_at)
         blob.extend_from_slice(self.session_id.as_bytes());
@@ -335,10 +339,47 @@ mod tests {
         assert!(constellation.update_presence(presence).is_err());
     }
 
+    fn sign_handoff_token_with_expiry(key: &SigningKey, expires_at: u64) -> HandoffToken {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+        let session_id = Uuid::new_v4();
+        let from_device = Uuid::new_v4();
+        let to_device = Uuid::new_v4();
+        let mut blob = Vec::with_capacity(56);
+        blob.extend_from_slice(session_id.as_bytes());
+        blob.extend_from_slice(from_device.as_bytes());
+        blob.extend_from_slice(to_device.as_bytes());
+        blob.extend_from_slice(&expires_at.to_le_bytes());
+        let sig: Signature = key.sign(&blob);
+
+        HandoffToken {
+            session_id,
+            from_device,
+            to_device,
+            expires_at,
+            signature_b64: B64.encode(sig.to_bytes()),
+        }
+    }
+
     #[test]
     fn handoff_token_verifies() {
         let key = SigningKey::generate(&mut OsRng);
         let token = HandoffToken::issue(&key, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), 60);
+        assert!(token.verify(&key.verifying_key()).is_ok());
+    }
+
+    #[test]
+    fn handoff_token_rejects_verify_side_ttl_bypass() {
+        let key = SigningKey::generate(&mut OsRng);
+        let ten_years_secs = 10 * 365 * 24 * 60 * 60;
+        let token = sign_handoff_token_with_expiry(&key, unix_now() + ten_years_secs);
+        assert!(token.verify(&key.verifying_key()).is_err());
+    }
+
+    #[test]
+    fn handoff_token_accepts_directly_signed_ttl_within_cap() {
+        let key = SigningKey::generate(&mut OsRng);
+        let token = sign_handoff_token_with_expiry(&key, unix_now() + 60);
         assert!(token.verify(&key.verifying_key()).is_ok());
     }
 
