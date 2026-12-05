@@ -93,6 +93,12 @@ pub struct DeviceJoin {
     pub constellation_signature_b64: String,
 }
 
+/// Tolerance for `joined_at` lying in the future, to absorb NTP jitter between
+/// devices. Same value as miru_agent::token::MAX_CLOCK_SKEW_SECS. Without this
+/// verify-side cap, a correctly signed join could carry an arbitrarily far-future
+/// timestamp and remain outside any validation of its claimed join time.
+pub const MAX_JOIN_CLOCK_SKEW_SECS: u64 = 300;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DevicePresence {
     pub device_id: Uuid,
@@ -165,6 +171,10 @@ impl Constellation {
         self.constellation_pubkey
             .verify_strict(&blob, &sig)
             .map_err(|_| anyhow::anyhow!("constellation signature invalid"))?;
+
+        if join.joined_at > unix_now().saturating_add(MAX_JOIN_CLOCK_SKEW_SECS) {
+            bail!("device join timestamp is in the future");
+        }
 
         self.members.write().insert(join.device_id, join);
         Ok(())
@@ -337,6 +347,75 @@ mod tests {
             signal_url: None,
         };
         assert!(constellation.update_presence(presence).is_err());
+    }
+
+    fn sign_join_with_timestamp(
+        constellation_key: &SigningKey,
+        device_pubkey: &VerifyingKey,
+        joined_at: u64,
+    ) -> DeviceJoin {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+        let device_id = Uuid::new_v4();
+        let mut blob = Vec::with_capacity(64 + 16);
+        blob.extend_from_slice(device_pubkey.as_bytes());
+        blob.extend_from_slice(&joined_at.to_le_bytes());
+        blob.extend_from_slice(device_id.as_bytes());
+        let sig: Signature = constellation_key.sign(&blob);
+
+        DeviceJoin {
+            device_id,
+            device_pubkey_b64: B64.encode(device_pubkey.as_bytes()),
+            joined_at,
+            constellation_signature_b64: B64.encode(sig.to_bytes()),
+        }
+    }
+
+    #[test]
+    fn join_rejects_far_future_joined_at() {
+        let constellation_key = SigningKey::generate(&mut OsRng);
+        let device_key = SigningKey::generate(&mut OsRng);
+        let ten_years_secs = 10 * 365 * 24 * 60 * 60;
+        let join = sign_join_with_timestamp(
+            &constellation_key,
+            &device_key.verifying_key(),
+            unix_now() + ten_years_secs,
+        );
+
+        let constellation = Constellation::new(constellation_key.verifying_key());
+        let err = constellation.accept_join(join).unwrap_err();
+        assert!(err.to_string().contains("future"));
+        assert_eq!(constellation.member_count(), 0);
+    }
+
+    #[test]
+    fn join_accepts_joined_at_within_future_clock_skew() {
+        let constellation_key = SigningKey::generate(&mut OsRng);
+        let device_key = SigningKey::generate(&mut OsRng);
+        let join = sign_join_with_timestamp(
+            &constellation_key,
+            &device_key.verifying_key(),
+            unix_now() + 60,
+        );
+
+        let constellation = Constellation::new(constellation_key.verifying_key());
+        constellation.accept_join(join).unwrap();
+        assert_eq!(constellation.member_count(), 1);
+    }
+
+    #[test]
+    fn join_accepts_past_joined_at() {
+        let constellation_key = SigningKey::generate(&mut OsRng);
+        let device_key = SigningKey::generate(&mut OsRng);
+        let join = sign_join_with_timestamp(
+            &constellation_key,
+            &device_key.verifying_key(),
+            unix_now() - 60 * 60,
+        );
+
+        let constellation = Constellation::new(constellation_key.verifying_key());
+        constellation.accept_join(join).unwrap();
+        assert_eq!(constellation.member_count(), 1);
     }
 
     fn sign_handoff_token_with_expiry(key: &SigningKey, expires_at: u64) -> HandoffToken {
