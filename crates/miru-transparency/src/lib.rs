@@ -102,6 +102,8 @@ impl CoSignedCommitment {
     ///   - The commitment matches SHA256(metadata || nonce)
     ///   - Both signatures are valid for the claimed pubkeys
     pub fn verify(&self, metadata: &SessionMetadata) -> Result<()> {
+        validate_time_order(metadata)?;
+
         let nonce_v = B64.decode(&self.nonce_b64)?;
         if nonce_v.len() != 32 {
             bail!("nonce length");
@@ -171,6 +173,8 @@ impl HostOnlyAttestation {
     ///   - The commitment matches SHA256(metadata || nonce)
     ///   - The host signature is valid against `metadata.host_pubkey_b64`
     pub fn verify_host(&self, metadata: &SessionMetadata) -> Result<()> {
+        validate_time_order(metadata)?;
+
         let nonce_v = B64.decode(&self.nonce_b64)?;
         if nonce_v.len() != 32 {
             bail!("nonce length");
@@ -326,6 +330,13 @@ fn node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     out
 }
 
+fn validate_time_order(metadata: &SessionMetadata) -> Result<()> {
+    if metadata.ended_at < metadata.started_at {
+        bail!("session ended_at is before started_at");
+    }
+    Ok(())
+}
+
 fn decode_pubkey(b64: &str) -> Result<VerifyingKey> {
     let v = B64.decode(b64)?;
     let arr: [u8; 32] = v.try_into().map_err(|_| anyhow::anyhow!("pubkey length"))?;
@@ -443,6 +454,50 @@ mod tests {
             cosigned.verify(&altered).is_err(),
             "tampered metadata should not verify"
         );
+    }
+
+    #[test]
+    fn cosigned_rejects_end_before_start() {
+        let host_key = SigningKey::generate(&mut OsRng);
+        let viewer_key = SigningKey::generate(&mut OsRng);
+        let mut meta = sample_metadata(&host_key.verifying_key(), &viewer_key.verifying_key());
+        meta.started_at = 1_700_001_000;
+        meta.ended_at = 1_700_000_000;
+
+        let cosigned = CoSignedCommitment::new(&meta, &host_key, &viewer_key).unwrap();
+        let err = cosigned
+            .verify(&meta)
+            .expect_err("ended_at before started_at must be rejected");
+        assert_eq!(err.to_string(), "session ended_at is before started_at");
+    }
+
+    #[test]
+    fn host_only_rejects_end_before_start() {
+        let host_key = SigningKey::generate(&mut OsRng);
+        let viewer_key = SigningKey::generate(&mut OsRng);
+        let mut meta = sample_metadata(&host_key.verifying_key(), &viewer_key.verifying_key());
+        meta.started_at = 1_700_001_000;
+        meta.ended_at = 1_700_000_000;
+
+        let att = HostOnlyAttestation::new(&meta, &host_key).unwrap();
+        let err = att
+            .verify_host(&meta)
+            .expect_err("ended_at before started_at must be rejected");
+        assert_eq!(err.to_string(), "session ended_at is before started_at");
+    }
+
+    #[test]
+    fn zero_length_session_is_accepted_by_both_verifiers() {
+        let host_key = SigningKey::generate(&mut OsRng);
+        let viewer_key = SigningKey::generate(&mut OsRng);
+        let mut meta = sample_metadata(&host_key.verifying_key(), &viewer_key.verifying_key());
+        meta.ended_at = meta.started_at;
+
+        let cosigned = CoSignedCommitment::new(&meta, &host_key, &viewer_key).unwrap();
+        assert!(cosigned.verify(&meta).is_ok());
+
+        let att = HostOnlyAttestation::new(&meta, &host_key).unwrap();
+        assert!(att.verify_host(&meta).is_ok());
     }
 
     #[test]
