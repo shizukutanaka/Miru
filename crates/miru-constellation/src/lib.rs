@@ -97,6 +97,13 @@ pub struct DeviceJoin {
 /// devices. Same value as miru_agent::token::MAX_CLOCK_SKEW_SECS. Without this
 /// verify-side cap, a correctly signed join could carry an arbitrarily far-future
 /// timestamp and remain outside any validation of its claimed join time.
+///
+/// There is deliberately no matching past-direction window: `joined_at` is a
+/// membership fact, not a credential lifetime. Lifetime-bearing credentials in
+/// this product (AgentToken, HandoffToken) carry an explicit expiry field in
+/// the signed payload and are capped against it; DeviceJoin's signed format
+/// has no expiry field, and nothing consumes `joined_at` for ordering or
+/// eviction. See `join_accepts_arbitrarily_old_joined_at` for the pin.
 pub const MAX_JOIN_CLOCK_SKEW_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,6 +423,44 @@ mod tests {
         let constellation = Constellation::new(constellation_key.verifying_key());
         constellation.accept_join(join).unwrap();
         assert_eq!(constellation.member_count(), 1);
+    }
+
+    // Design pin: the past direction of `joined_at` is unbounded on purpose.
+    //
+    // A far-future join time is never a legitimate fact, so the future side
+    // is capped (MAX_JOIN_CLOCK_SKEW_SECS). The past side is different:
+    // `joined_at` records when a device joined, and the signed format has
+    // no expiry field — unlike AgentToken (iat + exp with a verify-side
+    // TTL cap) and HandoffToken (expires_at with a verify-side TTL cap),
+    // whose windows exist because those formats carry a lifetime by
+    // design. Nothing in the workspace reads `joined_at` for ordering,
+    // eviction, or display, and the registry offers no removal/revocation
+    // path an age cap could reinforce, so capping the past would only
+    // reject legitimate re-presentation of a stored join (e.g. after a
+    // hub restart) without bounding any replay risk a fresh blob would
+    // not equally pose. If membership lifetime is ever wanted, it must be
+    // designed as an explicit expiry field in the signed blob, not
+    // retrofitted onto `joined_at`.
+    #[test]
+    fn join_accepts_arbitrarily_old_joined_at() {
+        let constellation_key = SigningKey::generate(&mut OsRng);
+        let device_key = SigningKey::generate(&mut OsRng);
+        let constellation = Constellation::new(constellation_key.verifying_key());
+
+        // Ten years in the past.
+        let ten_years_secs = 10 * 365 * 24 * 60 * 60;
+        let old = sign_join_with_timestamp(
+            &constellation_key,
+            &device_key.verifying_key(),
+            unix_now() - ten_years_secs,
+        );
+        constellation.accept_join(old).unwrap();
+
+        // The epoch itself.
+        let epoch = sign_join_with_timestamp(&constellation_key, &device_key.verifying_key(), 0);
+        constellation.accept_join(epoch).unwrap();
+
+        assert_eq!(constellation.member_count(), 2);
     }
 
     fn sign_handoff_token_with_expiry(key: &SigningKey, expires_at: u64) -> HandoffToken {
