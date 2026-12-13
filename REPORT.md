@@ -1,7 +1,7 @@
 # Patrol report — miru-mcp stdio 行長上限 (2026-12-13)
 
 - Branch: `patrol/miru-mcp-stdio-line-cap` (base: main `f278305`)
-- Commit: `304775716bee4727901d30c4dd27b22a50ecf5b2`
+- Commit: `6c088b1d6d87f931c687316aaf647c26553651cf`（実装コミット。本ファイルのハッシュ更新のみを行う後続コミットが先端になる場合があるため、正確な先端は `git rev-parse HEAD` で確認のこと）
 - 変更ファイル: `crates/miru-mcp/src/lib.rs` のみ（`git diff --stat` で確認済み）
 
 ## 変更概要
