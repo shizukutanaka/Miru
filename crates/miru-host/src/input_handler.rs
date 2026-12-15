@@ -42,6 +42,61 @@ const MAX_EVENTS_PER_SEC: u32 = 1000;
 /// event blocks the entire session loop (no pings, no video) until injection
 /// completes — an easy DoS from a Control-permission peer.
 const MAX_TEXT_CHARS: usize = 4096;
+/// Cap on the W3C physical-key identifier carried by key events. Every key in
+/// the mapping table is at most 14 bytes today; 64 leaves room for future W3C
+/// additions while stopping a peer from making us clone megabyte-sized strings
+/// into the held-key set.
+const MAX_KEY_CODE_BYTES: usize = 64;
+/// Cap on simultaneously tracked pressed keys. The physical-key table has 120
+/// entries, so 256 covers every real key with headroom for legacy keyCode-only
+/// viewers. Without a cardinality cap a control peer can grow `held_keys`
+/// forever by sending unique KeyDown pairs and never releasing them.
+const MAX_HELD_KEYS: usize = 256;
+
+fn valid_unit_interval(v: f32) -> bool {
+    (0.0..=1.0).contains(&v)
+}
+
+fn validate_position(x: f32, y: f32, kind: &str) -> Result<()> {
+    if !valid_unit_interval(x) || !valid_unit_interval(y) {
+        anyhow::bail!("{kind}: coordinates outside protocol range 0.0..=1.0 (x={x}, y={y})");
+    }
+    Ok(())
+}
+
+/// Reject values outside the protocol's input domain before they are remapped,
+/// injected, or retained. `display_map` clamps as a second line of defence, but
+/// relying on that clamp would silently accept malformed viewer input here.
+fn validate_input_kind(kind: &InputKind) -> Result<()> {
+    match kind {
+        InputKind::MouseMove { x, y, .. } => validate_position(*x, *y, "mouse_move")?,
+        InputKind::MouseDown { x, y, .. } => validate_position(*x, *y, "mouse_down")?,
+        InputKind::MouseUp { x, y, .. } => validate_position(*x, *y, "mouse_up")?,
+        InputKind::Scroll { dx, dy, x, y, .. } => {
+            validate_position(*x, *y, "scroll")?;
+            if !dx.is_finite() || !dy.is_finite() {
+                anyhow::bail!("scroll: deltas must be finite (dx={dx}, dy={dy})");
+            }
+        }
+        InputKind::KeyDown { code, .. } | InputKind::KeyUp { code, .. } => {
+            if let Some(code) = code {
+                if code.len() > MAX_KEY_CODE_BYTES {
+                    anyhow::bail!(
+                        "key event: code too long ({} bytes > {MAX_KEY_CODE_BYTES} limit)",
+                        code.len()
+                    );
+                }
+            }
+        }
+        InputKind::Text { text } => {
+            let chars = text.chars().count();
+            if chars > MAX_TEXT_CHARS {
+                anyhow::bail!("text event too long ({chars} chars > {MAX_TEXT_CHARS} limit)");
+            }
+        }
+    }
+    Ok(())
+}
 
 impl InputHandler {
     pub fn new() -> Self {
@@ -129,18 +184,17 @@ impl InputHandler {
             return Ok(());
         }
 
-        // Guard against a large Text event blocking the async event loop.
-        if let InputKind::Text { text } = &event.kind {
-            if text.chars().count() > MAX_TEXT_CHARS {
-                warn!("Text event too long ({} chars > {MAX_TEXT_CHARS}), dropped", text.chars().count());
-                return Ok(());
-            }
-        }
+        validate_input_kind(&event.kind)?;
 
         // Track press/release so teardown can un-stick anything still down.
         match &event.kind {
             InputKind::KeyDown { key, code, .. } => {
-                self.held_keys.insert((*key, code.clone()));
+                let entry = (*key, code.clone());
+                if !self.held_keys.contains(&entry) && self.held_keys.len() >= MAX_HELD_KEYS {
+                    warn!("Held-key tracking limit exceeded ({MAX_HELD_KEYS}) — dropping KeyDown");
+                    anyhow::bail!("too many simultaneous held keys (limit {MAX_HELD_KEYS})");
+                }
+                self.held_keys.insert(entry);
             }
             InputKind::KeyUp { key, code, .. } => {
                 self.held_keys.remove(&(*key, code.clone()));
@@ -376,5 +430,179 @@ mod tests {
             timestamp_ms: 0,
         };
         assert!(h.handle_input_with(&scroll, |_| Ok(())).is_ok());
+    }
+
+    #[test]
+    fn boundary_coordinates_are_accepted() {
+        let mut h = InputHandler::new();
+        for x in [0.0, 1.0] {
+            let ev = InputEvent {
+                kind: InputKind::MouseMove {
+                    x,
+                    y: 0.5,
+                    display: 0,
+                },
+                timestamp_ms: 0,
+            };
+            let mut injected = false;
+            assert!(h
+                .handle_input_with(&ev, |_| {
+                    injected = true;
+                    Ok(())
+                })
+                .is_ok());
+            assert!(injected);
+        }
+    }
+
+    /// Coordinates are specified as 0.0–1.0 in docs/protocol.md. Before this
+    /// validation, NaN/±inf/out-of-range values were silently clamped when a
+    /// display layout existed — or reached the OS backend unchanged when it did
+    /// not.
+    #[test]
+    fn invalid_coordinates_are_rejected_before_injection() {
+        let mut h = InputHandler::new();
+        for x in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let ev = InputEvent {
+                kind: InputKind::MouseMove {
+                    x,
+                    y: 0.5,
+                    display: 0,
+                },
+                timestamp_ms: 0,
+            };
+            let mut injected = false;
+            let err = h
+                .handle_input_with(&ev, |_| {
+                    injected = true;
+                    Ok(())
+                })
+                .expect_err("out-of-domain coordinate must fail");
+            assert!(
+                err.to_string().contains("protocol range"),
+                "unexpected error: {err}"
+            );
+            assert!(!injected, "invalid coordinate reached injector");
+        }
+    }
+
+    #[test]
+    fn non_finite_scroll_delta_is_rejected_before_injection() {
+        let mut h = InputHandler::new();
+        for dy in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let ev = InputEvent {
+                kind: InputKind::Scroll {
+                    dx: 0.0,
+                    dy,
+                    x: 0.5,
+                    y: 0.5,
+                    display: 0,
+                },
+                timestamp_ms: 0,
+            };
+            let mut injected = false;
+            let err = h
+                .handle_input_with(&ev, |_| {
+                    injected = true;
+                    Ok(())
+                })
+                .expect_err("non-finite scroll must fail");
+            assert!(
+                err.to_string().contains("finite"),
+                "unexpected error: {err}"
+            );
+            assert!(!injected);
+        }
+    }
+
+    #[test]
+    fn overlong_text_is_an_error_and_is_not_injected() {
+        let mut h = InputHandler::new();
+        let ev = InputEvent {
+            kind: InputKind::Text {
+                text: "x".repeat(MAX_TEXT_CHARS + 1),
+            },
+            timestamp_ms: 0,
+        };
+        let mut injected = false;
+        let err = h
+            .handle_input_with(&ev, |_| {
+                injected = true;
+                Ok(())
+            })
+            .expect_err("overlong text must fail");
+        assert!(
+            err.to_string().contains("text event too long"),
+            "unexpected error: {err}"
+        );
+        assert!(!injected);
+    }
+
+    #[test]
+    fn overlong_key_code_is_not_retained_or_injected() {
+        let mut h = InputHandler::new();
+        let ev = InputEvent {
+            kind: InputKind::KeyDown {
+                key: 1,
+                modifiers: 0,
+                code: Some("x".repeat(MAX_KEY_CODE_BYTES + 1)),
+            },
+            timestamp_ms: 0,
+        };
+        let mut injected = false;
+        let err = h
+            .handle_input_with(&ev, |_| {
+                injected = true;
+                Ok(())
+            })
+            .expect_err("overlong key code must fail");
+        assert!(
+            err.to_string().contains("code too long"),
+            "unexpected error: {err}"
+        );
+        assert!(!injected);
+        assert_eq!(h.held_key_count(), 0);
+    }
+
+    /// Regression for the measured retention issue: unique KeyDown pairs were
+    /// cloned into `held_keys` without any cardinality bound. A control peer
+    /// could therefore grow host memory for as long as the session stayed open.
+    #[test]
+    fn held_key_tracking_has_a_cardinality_bound() {
+        let mut h = InputHandler::new();
+        for i in 0..MAX_HELD_KEYS as u32 {
+            let ev = InputEvent {
+                kind: InputKind::KeyDown {
+                    key: i,
+                    modifiers: 0,
+                    code: Some(format!("K{i}")),
+                },
+                timestamp_ms: 0,
+            };
+            assert!(h.handle_input_with(&ev, |_| Ok(())).is_ok());
+        }
+        assert_eq!(h.held_key_count(), MAX_HELD_KEYS);
+
+        let ev = InputEvent {
+            kind: InputKind::KeyDown {
+                key: MAX_HELD_KEYS as u32,
+                modifiers: 0,
+                code: Some("overflow".to_string()),
+            },
+            timestamp_ms: 0,
+        };
+        let mut injected = false;
+        let err = h
+            .handle_input_with(&ev, |_| {
+                injected = true;
+                Ok(())
+            })
+            .expect_err("keydown beyond the held-key cap must fail");
+        assert!(
+            err.to_string().contains("held keys"),
+            "unexpected error: {err}"
+        );
+        assert!(!injected);
+        assert_eq!(h.held_key_count(), MAX_HELD_KEYS);
     }
 }
