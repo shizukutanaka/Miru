@@ -612,7 +612,9 @@ async fn handle_viewer(relay_url: String, token: String, config: HostConfig) -> 
                         #[cfg(not(feature = "agent"))]
                         let allowed = true;
                         if allowed {
-                            let _ = input_handler.handle_input(&evt);
+                            if let Err(e) = input_handler.handle_input(&evt) {
+                                warn!("Input event rejected: {e}");
+                            }
                         }
                     }
                     Some(Msg::ClipboardSync(s)) if matches!(permission, Permission::Full) => {
