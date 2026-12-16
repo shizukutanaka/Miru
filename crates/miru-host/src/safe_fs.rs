@@ -21,8 +21,6 @@ pub struct FileTransferConfig {
     /// Per-file size cap.
     pub max_file_bytes: u64,
     /// Total transfer size cap (across all files in one session).
-    /// Enforced by the session layer when session-level accounting is added.
-    #[allow(dead_code)]
     pub max_session_bytes: u64,
 }
 

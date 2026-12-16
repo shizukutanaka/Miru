@@ -3348,7 +3348,6 @@ dependencies = [
  "miru-agent",
  "miru-auth",
  "miru-capture",
- "miru-codec",
  "miru-common",
  "miru-input",
  "miru-sandbox",

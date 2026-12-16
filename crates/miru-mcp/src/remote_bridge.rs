@@ -5,7 +5,6 @@
 
 use anyhow::{bail, Context, Result};
 use miru_auth::DeviceIdentity;
-use miru_codec::{i420_to_jpeg, Decoder};
 use miru_common::{
     message::{
         AudioCodec, ClipboardFormat, ClipboardSync, Features, InputEvent, Msg, VideoCodec,
@@ -29,9 +28,8 @@ use crate::server::HostBridge;
 /// tree, so no conforming host frame is rejected by dimension alone.
 const MAX_FRAME_DIM: u32 = 32768;
 /// RGB memory budget for one decoded frame. The `image` crate's default
-/// allocation limit is 512 MiB; making the same budget explicit here also
-/// covers the VP9/VP8 decode → I420 → RGB conversion path, where that crate
-/// is not involved.
+/// allocation limit is 512 MiB; making the same budget explicit here keeps the
+/// pre-decode dimension check and the decoder's allocation limit aligned.
 const MAX_DECODED_RGB_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum PNG screenshot retained and returned by the remote bridge.
 /// 32 MiB is the existing per-frame recording cap in miru-client. PNG screen
@@ -56,6 +54,20 @@ fn capture_slot(slot: &Option<FrameSlot>) -> Option<Result<Vec<u8>>> {
         ))),
         None => None,
     }
+}
+
+/// The bridge negotiates JPEG only. Reject any host frame claiming another
+/// codec rather than handing attacker-controlled compressed data to a native
+/// decoder whose output dimensions cannot be preflighted here.
+fn remote_bridge_video_codecs() -> [VideoCodec; 1] {
+    [VideoCodec::Jpeg]
+}
+
+fn validate_bridge_frame_codec(codec: &VideoCodec) -> Result<()> {
+    if *codec != VideoCodec::Jpeg {
+        bail!("remote bridge negotiated JPEG but received {codec:?}");
+    }
+    Ok(())
 }
 
 fn validate_decoded_frame_size(width: u32, height: u32) -> Result<()> {
@@ -139,7 +151,14 @@ impl RemoteBridge {
         .await?;
 
         let viewer_features = Features {
-            codecs: vec![VideoCodec::Vp9, VideoCodec::Vp8, VideoCodec::Jpeg],
+            // MCP screenshots are occasional still images, not an interactive
+            // video viewport. Advertise only JPEG so every returned frame can be
+            // dimension-preflighted by the image decoder before allocation. VP9
+            // dimensions are inside the compressed bitstream; validating them
+            // before native decode would require duplicating VP9/VP8 header and
+            // reference-frame state here, so this bridge does not accept that
+            // decode path.
+            codecs: remote_bridge_video_codecs().to_vec(),
             audio_codecs: vec![AudioCodec::Pcm],
             hw_decode: false,
             hw_encode: false,
@@ -157,8 +176,7 @@ impl RemoteBridge {
         .context("handshake failed")?;
 
         relay.install_ciphers(result.tx, result.rx).await;
-        let video_codec = result.selected_video_codec.clone();
-        info!("RemoteBridge: session established (codec={:?})", video_codec);
+        info!("RemoteBridge: session established (codec={:?})", result.selected_video_codec);
 
         let relay = Arc::new(relay);
         let latest_png: Arc<Mutex<Option<FrameSlot>>> = Arc::new(Mutex::new(None));
@@ -169,7 +187,7 @@ impl RemoteBridge {
             let latest_png = Arc::clone(&latest_png);
             let latest_clipboard = Arc::clone(&latest_clipboard);
             tokio::spawn(async move {
-                recv_loop(relay, latest_png, latest_clipboard, video_codec).await;
+                recv_loop(relay, latest_png, latest_clipboard).await;
             });
         }
 
@@ -186,10 +204,7 @@ async fn recv_loop(
     relay: Arc<RelayTransport>,
     latest_png: Arc<Mutex<Option<FrameSlot>>>,
     latest_clipboard: Arc<Mutex<Option<String>>>,
-    codec: VideoCodec,
 ) {
-    let mut decoder: Option<Decoder> = None;
-
     loop {
         match relay.recv_msg().await {
             Ok(Some(Msg::ClipboardSync(cs))) => {
@@ -207,45 +222,23 @@ async fn recv_loop(
             Ok(Some(Msg::VideoFrame(vf))) => {
                 // The frame header carries the capture dimensions. Checking them
                 // before decode avoids work for honest-but-oversized frames; the
-                // post-decode check below remains necessary because a hostile
-                // peer can lie in this metadata.
+                // JPEG parser still re-checks the dimensions encoded in the actual
+                // image below because a hostile peer can lie in this metadata.
                 if let Err(e) = validate_decoded_frame_size(vf.width, vf.height) {
                     warn!("RemoteBridge: video frame rejected before decode: {e}");
                     *latest_png.lock() = Some(FrameSlot::Rejected(e.to_string()));
                     continue;
                 }
-                let jpeg = if vf.codec == VideoCodec::Jpeg {
-                    Some(vf.data)
-                } else {
-                    if decoder.is_none() {
-                        match Decoder::new(codec.clone()) {
-                            Ok(d) => { decoder = Some(d); }
-                            Err(e) => { warn!("RemoteBridge: decoder init: {e}"); continue; }
-                        }
-                    }
-                    match decoder
-                        .as_mut()
-                        .and_then(|d| d.decode(&vf.data, vf.timestamp_ms).ok().flatten())
-                    {
-                        Some(frame) => match validate_decoded_frame_size(frame.width, frame.height)
-                        {
-                            Ok(()) => i420_to_jpeg(&frame, 85).ok(),
-                            Err(e) => {
-                                warn!("RemoteBridge: decoded video frame rejected: {e}");
-                                *latest_png.lock() = Some(FrameSlot::Rejected(e.to_string()));
-                                None
-                            }
-                        },
-                        None => None,
-                    }
-                };
-                if let Some(j) = jpeg {
-                    match jpeg_to_png(&j) {
-                        Ok(png) => *latest_png.lock() = Some(FrameSlot::Ready(png)),
-                        Err(e) => {
-                            warn!("RemoteBridge: JPEG→PNG conversion failed: {e}");
-                            *latest_png.lock() = Some(FrameSlot::Rejected(e.to_string()));
-                        }
+                if let Err(e) = validate_bridge_frame_codec(&vf.codec) {
+                    warn!("RemoteBridge: video frame rejected before decode: {e}");
+                    *latest_png.lock() = Some(FrameSlot::Rejected(e.to_string()));
+                    continue;
+                }
+                match jpeg_to_png(&vf.data) {
+                    Ok(png) => *latest_png.lock() = Some(FrameSlot::Ready(png)),
+                    Err(e) => {
+                        warn!("RemoteBridge: JPEG→PNG conversion failed: {e}");
+                        *latest_png.lock() = Some(FrameSlot::Rejected(e.to_string()));
                     }
                 }
             }
@@ -503,6 +496,22 @@ mod tests {
             err.to_string().contains("dimension limit"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn non_jpeg_frame_codec_is_rejected_before_native_decode() {
+        let err = validate_bridge_frame_codec(&VideoCodec::Vp9)
+            .expect_err("VP9 must not enter the MCP bridge decoder path");
+        assert!(
+            err.to_string().contains("negotiated JPEG"),
+            "unexpected error: {err}"
+        );
+        assert!(validate_bridge_frame_codec(&VideoCodec::Jpeg).is_ok());
+    }
+
+    #[test]
+    fn bridge_advertises_only_self_validating_jpeg_decode_path() {
+        assert_eq!(remote_bridge_video_codecs(), [VideoCodec::Jpeg]);
     }
 
     #[test]
