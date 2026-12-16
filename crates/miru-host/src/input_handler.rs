@@ -52,6 +52,9 @@ const MAX_KEY_CODE_BYTES: usize = 64;
 /// viewers. Without a cardinality cap a control peer can grow `held_keys`
 /// forever by sending unique KeyDown pairs and never releasing them.
 const MAX_HELD_KEYS: usize = 256;
+const MAX_SCROLL_NOTCHES: f32 = 100.0;
+const MAX_LEGACY_KEY_CODE: u32 = 0xff;
+const VALID_MODIFIER_MASK: u8 = 0x0f;
 
 fn valid_unit_interval(v: f32) -> bool {
     (0.0..=1.0).contains(&v)
@@ -77,8 +80,24 @@ fn validate_input_kind(kind: &InputKind) -> Result<()> {
             if !dx.is_finite() || !dy.is_finite() {
                 anyhow::bail!("scroll: deltas must be finite (dx={dx}, dy={dy})");
             }
+            if dx.abs() > MAX_SCROLL_NOTCHES || dy.abs() > MAX_SCROLL_NOTCHES {
+                anyhow::bail!(
+                    "scroll: deltas outside input range ±{MAX_SCROLL_NOTCHES} notches (dx={dx}, dy={dy})"
+                );
+            }
         }
-        InputKind::KeyDown { code, .. } | InputKind::KeyUp { code, .. } => {
+        InputKind::KeyDown { key, modifiers, code } | InputKind::KeyUp { key, modifiers, code } => {
+            if *key > MAX_LEGACY_KEY_CODE {
+                anyhow::bail!(
+                    "key event: legacy key outside input range 0..={MAX_LEGACY_KEY_CODE} (key={key})"
+                );
+            }
+            if *modifiers & !VALID_MODIFIER_MASK != 0 {
+                anyhow::bail!(
+                    "key event: modifier bits outside input mask 0x{VALID_MODIFIER_MASK:02x} (modifiers=0x{:02x})",
+                    *modifiers
+                );
+            }
             if let Some(code) = code {
                 if code.len() > MAX_KEY_CODE_BYTES {
                     anyhow::bail!(
@@ -159,6 +178,20 @@ impl InputHandler {
         }
     }
 
+    fn validate_display_index(&self, kind: &InputKind) -> Result<()> {
+        let display = match kind {
+            InputKind::MouseMove { display, .. }
+            | InputKind::MouseDown { display, .. }
+            | InputKind::MouseUp { display, .. }
+            | InputKind::Scroll { display, .. } => *display,
+            _ => return Ok(()),
+        };
+        if !self.displays.is_empty() && !self.displays.iter().any(|d| d.index == display) {
+            anyhow::bail!("input event: unknown display index {display}");
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn held_key_count(&self) -> usize {
         self.held_keys.len()
@@ -185,6 +218,7 @@ impl InputHandler {
         }
 
         validate_input_kind(&event.kind)?;
+        self.validate_display_index(&event.kind)?;
 
         // Track press/release so teardown can un-stick anything still down.
         match &event.kind {
@@ -439,6 +473,53 @@ mod tests {
     }
 
     #[test]
+    fn input_display_index_boundary_is_enforced_before_injection() {
+        let mut h = InputHandler::new();
+        h.set_displays(vec![
+            display(0, 0, 1920, true),
+            display(1, 1920, 1920, false),
+        ]);
+
+        let valid = InputEvent {
+            kind: InputKind::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                display: 1,
+            },
+            timestamp_ms: 0,
+        };
+        let mut injected = false;
+        assert!(h
+            .handle_input_with(&valid, |_| {
+                injected = true;
+                Ok(())
+            })
+            .is_ok());
+        assert!(injected);
+
+        let invalid = InputEvent {
+            kind: InputKind::MouseMove {
+                x: 0.5,
+                y: 0.5,
+                display: 2,
+            },
+            timestamp_ms: 0,
+        };
+        let mut injected = false;
+        let err = h
+            .handle_input_with(&invalid, |_| {
+                injected = true;
+                Ok(())
+            })
+            .expect_err("display index outside the advertised layout must fail");
+        assert!(
+            err.to_string().contains("unknown display index"),
+            "unexpected error: {err}"
+        );
+        assert!(!injected);
+    }
+
+    #[test]
     fn boundary_coordinates_are_accepted() {
         let mut h = InputHandler::new();
         for x in [0.0, 1.0] {
@@ -576,10 +657,10 @@ mod tests {
     #[test]
     fn held_key_tracking_has_a_cardinality_bound() {
         let mut h = InputHandler::new();
-        for i in 0..MAX_HELD_KEYS as u32 {
+        for i in 0..MAX_HELD_KEYS {
             let ev = InputEvent {
                 kind: InputKind::KeyDown {
-                    key: i,
+                    key: 1,
                     modifiers: 0,
                     code: Some(format!("K{i}")),
                 },
@@ -591,7 +672,7 @@ mod tests {
 
         let ev = InputEvent {
             kind: InputKind::KeyDown {
-                key: MAX_HELD_KEYS as u32,
+                key: 1,
                 modifiers: 0,
                 code: Some("overflow".to_string()),
             },
@@ -611,6 +692,163 @@ mod tests {
         assert!(!injected);
         assert_eq!(h.held_key_count(), MAX_HELD_KEYS);
     }
+
+    #[test]
+    fn scroll_deltas_at_boundary_are_accepted() {
+        let mut h = InputHandler::new();
+        for (dx, dy) in [
+            (MAX_SCROLL_NOTCHES, -MAX_SCROLL_NOTCHES),
+            (-MAX_SCROLL_NOTCHES, MAX_SCROLL_NOTCHES),
+        ] {
+            let ev = InputEvent {
+                kind: InputKind::Scroll {
+                    dx,
+                    dy,
+                    x: 0.5,
+                    y: 0.5,
+                    display: 0,
+                },
+                timestamp_ms: 0,
+            };
+            let mut injected = false;
+            assert!(h
+                .handle_input_with(&ev, |_| {
+                    injected = true;
+                    Ok(())
+                })
+                .is_ok());
+            assert!(injected);
+        }
+    }
+
+    #[test]
+    fn scroll_deltas_outside_boundary_are_rejected_before_injection() {
+        let mut h = InputHandler::new();
+        for (dx, dy) in [
+            (0.0, MAX_SCROLL_NOTCHES + 0.01),
+            (0.0, -MAX_SCROLL_NOTCHES - 0.01),
+            (MAX_SCROLL_NOTCHES + 0.01, 0.0),
+            (-MAX_SCROLL_NOTCHES - 0.01, 0.0),
+            (0.0, f32::MAX),
+            (0.0, f32::MIN),
+        ] {
+            let ev = InputEvent {
+                kind: InputKind::Scroll {
+                    dx,
+                    dy,
+                    x: 0.5,
+                    y: 0.5,
+                    display: 0,
+                },
+                timestamp_ms: 0,
+            };
+            let mut injected = false;
+            let err = h
+                .handle_input_with(&ev, |_| {
+                    injected = true;
+                    Ok(())
+                })
+                .expect_err("out-of-range scroll must fail");
+            assert!(
+                err.to_string().contains("scroll"),
+                "unexpected error: {err}"
+            );
+            assert!(!injected);
+        }
+    }
+
+    #[test]
+    fn legacy_keycode_boundary_is_enforced_before_injection() {
+        let mut h = InputHandler::new();
+        let valid = InputEvent {
+            kind: InputKind::KeyDown {
+                key: MAX_LEGACY_KEY_CODE,
+                modifiers: 0,
+                code: None,
+            },
+            timestamp_ms: 0,
+        };
+        assert!(h.handle_input_with(&valid, |_| Ok(())).is_ok());
+
+        let invalid = InputEvent {
+            kind: InputKind::KeyDown {
+                key: MAX_LEGACY_KEY_CODE + 1,
+                modifiers: 0,
+                code: None,
+            },
+            timestamp_ms: 0,
+        };
+        let mut injected = false;
+        let err = h
+            .handle_input_with(&invalid, |_| {
+                injected = true;
+                Ok(())
+            })
+            .expect_err("keyCode above the legacy domain must fail");
+        assert!(
+            err.to_string().contains("legacy key"),
+            "unexpected error: {err}"
+        );
+        assert!(!injected);
+    }
+
+    #[test]
+    fn modifier_mask_boundary_is_enforced_before_injection() {
+        let mut h = InputHandler::new();
+        let valid = InputEvent {
+            kind: InputKind::KeyDown {
+                key: 65,
+                modifiers: VALID_MODIFIER_MASK,
+                code: None,
+            },
+            timestamp_ms: 0,
+        };
+        assert!(h.handle_input_with(&valid, |_| Ok(())).is_ok());
+
+        let invalid = InputEvent {
+            kind: InputKind::KeyUp {
+                key: 65,
+                modifiers: VALID_MODIFIER_MASK + 1,
+                code: None,
+            },
+            timestamp_ms: 0,
+        };
+        let mut injected = false;
+        let err = h
+            .handle_input_with(&invalid, |_| {
+                injected = true;
+                Ok(())
+            })
+            .expect_err("undefined modifier bit must fail");
+        assert!(
+            err.to_string().contains("modifier"),
+            "unexpected error: {err}"
+        );
+        assert!(!injected);
+    }
+
+    #[test]
+    fn text_and_key_code_at_length_boundaries_are_accepted() {
+        let mut h = InputHandler::new();
+        let text = InputEvent {
+            kind: InputKind::Text {
+                text: "x".repeat(MAX_TEXT_CHARS),
+            },
+            timestamp_ms: 0,
+        };
+        assert!(h.handle_input_with(&text, |_| Ok(())).is_ok());
+
+        let key = InputEvent {
+            kind: InputKind::KeyDown {
+                key: 65,
+                modifiers: 0,
+                code: Some("x".repeat(MAX_KEY_CODE_BYTES)),
+            },
+            timestamp_ms: 0,
+        };
+        assert!(h.handle_input_with(&key, |_| Ok(())).is_ok());
+    }
+
     /// ClipboardFormat::Text is a text payload, not an opaque byte bag. The
     /// previous lossy conversion silently replaced malformed sequences and put
     /// different bytes on the host clipboard than the peer sent.
