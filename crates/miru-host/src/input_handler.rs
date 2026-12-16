@@ -8,7 +8,7 @@
 use anyhow::Result;
 use miru_common::display_map;
 use miru_common::message::{
-    ClipboardFormat, ClipboardSync, DisplayInfo, InputEvent, InputKind, MouseButton,
+    ClipboardFormat, ClipboardSync, DisplayInfo, InputEvent, InputKind,
 };
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -264,8 +264,13 @@ impl InputHandler {
     pub fn handle_clipboard(&self, sync: &ClipboardSync) -> Result<()> {
         match sync.format {
             ClipboardFormat::Text => {
-                let text = String::from_utf8_lossy(&sync.data);
-                miru_input::set_clipboard(&text)
+                // Text clipboard data is part of the session input domain. Lossy
+                // conversion would silently rewrite malformed bytes before putting
+                // them on the user's clipboard; reject them with a reason instead.
+                let text = std::str::from_utf8(&sync.data).map_err(|e| {
+                    anyhow::anyhow!("text clipboard payload is not valid UTF-8: {e}")
+                })?;
+                miru_input::set_clipboard(text)
             }
             ClipboardFormat::Html => miru_input::set_clipboard_raw(&sync.data, "text/html"),
             ClipboardFormat::Image => miru_input::set_clipboard_raw(&sync.data, "image/png"),
@@ -285,6 +290,7 @@ impl Drop for InputHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use miru_common::message::MouseButton;
 
     fn key_evt(down: bool, code: &str) -> InputEvent {
         let kind = if down {
@@ -604,5 +610,23 @@ mod tests {
         );
         assert!(!injected);
         assert_eq!(h.held_key_count(), MAX_HELD_KEYS);
+    }
+    /// ClipboardFormat::Text is a text payload, not an opaque byte bag. The
+    /// previous lossy conversion silently replaced malformed sequences and put
+    /// different bytes on the host clipboard than the peer sent.
+    #[test]
+    fn invalid_utf8_text_clipboard_is_rejected_before_os_injection() {
+        let h = InputHandler::new();
+        let sync = ClipboardSync {
+            format: ClipboardFormat::Text,
+            data: vec![b'a', 0xff, b'b'],
+        };
+        let err = h
+            .handle_clipboard(&sync)
+            .expect_err("invalid UTF-8 text clipboard must fail");
+        assert!(
+            err.to_string().contains("valid UTF-8"),
+            "unexpected error: {err}"
+        );
     }
 }

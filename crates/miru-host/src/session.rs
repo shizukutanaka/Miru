@@ -56,11 +56,33 @@ fn file_transfer_dir() -> PathBuf {
         .join("Miru")
 }
 
+/// Validate viewer QoS preferences against the protocol domain before they
+/// influence capture/encoder control. Unknown modes previously fell back to
+/// "balanced" silently, and min_quality is documented as 0–100 but u8 admits
+/// values above that range.
+fn validate_qos_hint(hint: &miru_common::message::QosHint) -> Result<()> {
+    if !matches!(hint.mode.as_str(), "quality" | "balanced" | "smooth") {
+        anyhow::bail!("QoS hint mode must be quality, balanced, or smooth");
+    }
+    if hint.min_quality > 100 {
+        anyhow::bail!(
+            "QoS hint min_quality {} exceeds 0–100 range",
+            hint.min_quality
+        );
+    }
+    Ok(())
+}
+
+fn display_index_exists(displays: &[miru_common::message::DisplayInfo], index: u8) -> bool {
+    displays.iter().any(|d| d.index == index)
+}
+
 /// Handle an incoming FileTransfer message from a viewer with Full permission.
 fn handle_file_transfer(
     ft: FileTransfer,
     transfers: &mut HashMap<Uuid, FileReceive>,
     ft_cfg: &safe_fs::FileTransferConfig,
+    session_bytes: &mut u64,
 ) {
     match ft {
         FileTransfer::Start { id, name, size, hash } => {
@@ -72,6 +94,10 @@ fn handle_file_transfer(
             }
             if size > ft_cfg.max_file_bytes {
                 warn!("FileTransfer {id}: rejected — {size} bytes exceeds limit");
+                return;
+            }
+            if size > ft_cfg.max_session_bytes {
+                warn!("FileTransfer {id}: rejected — {size} bytes exceeds per-session limit");
                 return;
             }
             let safe_name = safe_fs::sanitize_filename(&name);
@@ -129,6 +155,17 @@ fn handle_file_transfer(
                     transfers.remove(&id);
                     return;
                 }
+                let chunk_len = data.len() as u64;
+                let remaining = ft_cfg.max_session_bytes.saturating_sub(*session_bytes);
+                if chunk_len > remaining {
+                    warn!(
+                        "FileTransfer {id}: chunk of {chunk_len} bytes exceeds remaining per-session budget {remaining} — aborting"
+                    );
+                    let _ = std::fs::remove_file(&rx.temp_path);
+                    transfers.remove(&id);
+                    return;
+                }
+                *session_bytes = session_bytes.saturating_add(chunk_len);
                 if let Err(e) = rx.file.seek(SeekFrom::Start(offset))
                     .and_then(|_| rx.file.write_all(&data))
                 {
@@ -541,10 +578,11 @@ async fn handle_viewer(relay_url: String, token: String, config: HostConfig) -> 
         None
     };
     let mut file_transfers: HashMap<Uuid, FileReceive> = HashMap::new();
+    let mut file_transfer_session_bytes = 0u64;
 
     // 7. Main loop
     let mut input_handler = InputHandler::new();
-    input_handler.set_displays(display_list);
+    input_handler.set_displays(display_list.clone());
     let mut ping_ticker = time::interval(Duration::from_secs(1));
     // Bytes sent since last ping tick — used to estimate delivery rate for BBR.
     let mut bytes_since_ping: u64 = 0;
@@ -623,13 +661,17 @@ async fn handle_viewer(relay_url: String, token: String, config: HostConfig) -> 
                         // to 64 MiB; a cap here is the last defence before the OS API.
                         const MAX_VIEWER_CLIP_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
                         if s.data.len() <= MAX_VIEWER_CLIP_BYTES {
-                            let _ = input_handler.handle_clipboard(&s);
+                            if let Err(e) = input_handler.handle_clipboard(&s) {
+                                warn!("ClipboardSync from viewer rejected: {e}");
+                            }
                         } else {
                             warn!("ClipboardSync from viewer too large ({} bytes) — dropped", s.data.len());
                         }
                     }
                     Some(Msg::SelectDisplay(sel)) if matches!(permission, Permission::Control | Permission::Full) => {
-                        if sel.index != current_display_idx {
+                        if !display_index_exists(&display_list, sel.index) {
+                            warn!("SelectDisplay rejected: unknown display index {}", sel.index);
+                        } else if sel.index != current_display_idx {
                             info!("Display switch: {} → {}", current_display_idx, sel.index);
                             match create_capturer() {
                                 Ok(new_capturer) => {
@@ -687,14 +729,24 @@ async fn handle_viewer(relay_url: String, token: String, config: HostConfig) -> 
                         }
                     }
                     Some(Msg::QosHint(hint)) if matches!(permission, Permission::Control | Permission::Full) => {
-                        // Apply viewer quality preference to QoS floor/ceiling.
-                        let mut q = qos.lock();
-                        q.apply_hint(&hint);
-                        // MutexGuard drops here before any await
+                        // Apply viewer quality preference to QoS floor/ceiling only
+                        // after checking the protocol value domain.
+                        if let Err(e) = validate_qos_hint(&hint) {
+                            warn!("QoS hint rejected: {e}");
+                        } else {
+                            let mut q = qos.lock();
+                            q.apply_hint(&hint);
+                            // MutexGuard drops here before any await
+                        }
                     }
                     Some(Msg::FileTransfer(ft)) if ft_cfg.is_some() => {
                         if let Some(cfg) = ft_cfg.as_ref() {
-                            handle_file_transfer(ft, &mut file_transfers, cfg);
+                            handle_file_transfer(
+                                ft,
+                                &mut file_transfers,
+                                cfg,
+                                &mut file_transfer_session_bytes,
+                            );
                         }
                     }
                     Some(Msg::Pong(p)) => {
@@ -954,4 +1006,151 @@ fn hash_file_streaming(path: &std::path::Path) -> std::io::Result<String> {
     }
     let digest = ctx.finish();
     Ok(digest.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_qos_hints_are_accepted() {
+        for mode in ["quality", "balanced", "smooth"] {
+            let hint = miru_common::message::QosHint {
+                mode: mode.to_string(),
+                max_fps: 60,
+                min_quality: 100,
+            };
+            assert!(validate_qos_hint(&hint).is_ok());
+        }
+    }
+
+    #[test]
+    fn qos_hint_quality_above_protocol_range_is_rejected() {
+        let hint = miru_common::message::QosHint {
+            mode: "quality".to_string(),
+            max_fps: 60,
+            min_quality: 101,
+        };
+        let err = validate_qos_hint(&hint).expect_err("min_quality > 100 must fail");
+        assert!(
+            err.to_string().contains("0–100"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Unknown modes were previously treated as balanced. That made a malformed
+    /// peer indistinguishable from a peer that intentionally asked for balanced
+    /// mode, so the protocol domain is now explicit.
+    #[test]
+    fn unknown_qos_hint_mode_is_rejected() {
+        let hint = miru_common::message::QosHint {
+            mode: "ultra".repeat(1000),
+            max_fps: 60,
+            min_quality: 50,
+        };
+        let err = validate_qos_hint(&hint).expect_err("unknown mode must fail");
+        assert!(
+            err.to_string().contains("quality, balanced, or smooth"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn file_transfer_start_larger_than_session_budget_is_rejected() {
+        let root = std::env::temp_dir().join(format!("miru-ft-start-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = safe_fs::FileTransferConfig {
+            allowed_roots: vec![root.clone()],
+            max_file_bytes: 16,
+            max_session_bytes: 5,
+        };
+        let mut transfers = HashMap::new();
+        let mut session_bytes = 0u64;
+        let id = Uuid::new_v4();
+        handle_file_transfer(
+            FileTransfer::Start {
+                id,
+                name: "data.bin".to_string(),
+                size: 6,
+                hash: "0".repeat(64),
+            },
+            &mut transfers,
+            &cfg,
+            &mut session_bytes,
+        );
+        assert!(transfers.is_empty());
+        assert!(!root.join(format!(".{id}.tmp")).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn file_transfer_session_budget_counts_rewritten_chunks() {
+        let root = std::env::temp_dir().join(format!("miru-ft-chunk-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = safe_fs::FileTransferConfig {
+            allowed_roots: vec![root.clone()],
+            max_file_bytes: 16,
+            max_session_bytes: 5,
+        };
+        let mut transfers = HashMap::new();
+        let mut session_bytes = 0u64;
+        let id = Uuid::new_v4();
+        handle_file_transfer(
+            FileTransfer::Start {
+                id,
+                name: "data.bin".to_string(),
+                size: 5,
+                hash: "0".repeat(64),
+            },
+            &mut transfers,
+            &cfg,
+            &mut session_bytes,
+        );
+        assert_eq!(transfers.len(), 1);
+
+        handle_file_transfer(
+            FileTransfer::Chunk {
+                id,
+                offset: 0,
+                data: vec![1, 2, 3],
+            },
+            &mut transfers,
+            &cfg,
+            &mut session_bytes,
+        );
+        assert_eq!(session_bytes, 3);
+        assert_eq!(transfers.len(), 1);
+
+        handle_file_transfer(
+            FileTransfer::Chunk {
+                id,
+                offset: 2,
+                data: vec![4, 5, 6],
+            },
+            &mut transfers,
+            &cfg,
+            &mut session_bytes,
+        );
+        assert_eq!(session_bytes, 3);
+        assert!(transfers.is_empty());
+        assert!(!root.join(format!(".{id}.tmp")).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn select_display_index_must_exist_in_advertised_layout() {
+        let display = miru_common::message::DisplayInfo {
+            index: 2,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            name: "external".to_string(),
+            primary: true,
+        };
+        assert!(display_index_exists(std::slice::from_ref(&display), 2));
+        assert!(!display_index_exists(std::slice::from_ref(&display), 1));
+        assert!(!display_index_exists(&[], 0));
+    }
 }
