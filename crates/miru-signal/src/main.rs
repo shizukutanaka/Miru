@@ -18,7 +18,7 @@ use axum::{
 use dashmap::DashMap;
 use miru_common::message::{ConnectAck, Msg, RegisterAck, RelayOffer};
 use serde::Deserialize;
-use std::{net::{IpAddr, SocketAddr}, sync::Arc, time::{Duration, Instant}};
+use std::{net::{IpAddr, SocketAddr}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 use rand::Rng;
@@ -39,6 +39,8 @@ const CONNECT_RATE_WINDOW: Duration = Duration::from_secs(60);
 struct AppState {
     registry: Arc<DashMap<String, DeviceEntry>>,
     relay_sessions: Arc<DashMap<String, RelaySlot>>,
+    registry_admission: Arc<Mutex<()>>,
+    relay_session_admission: Arc<Mutex<()>>,
     /// Per-IP rate limiter for Connect requests (prevents connection flooding).
     connect_rate: Arc<DashMap<IpAddr, ConnectBucket>>,
     max_devices: usize,
@@ -93,6 +95,13 @@ struct RelaySlot {
     viewer: Option<mpsc::Sender<Vec<u8>>>,
 }
 
+fn lock_admission(mutex: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 impl AppState {
     fn new(relay_port: u16) -> Self {
         let max_devices = std::env::var("MIRU_MAX_DEVICES")
@@ -112,6 +121,8 @@ impl AppState {
         Self {
             registry: Arc::new(DashMap::new()),
             relay_sessions: Arc::new(DashMap::new()),
+            registry_admission: Arc::new(Mutex::new(())),
+            relay_session_admission: Arc::new(Mutex::new(())),
             connect_rate: Arc::new(DashMap::new()),
             max_devices,
             max_relay_sessions,
@@ -419,11 +430,34 @@ async fn process_rdv_msg(
                 }
             }
 
-            // Reject if we've hit the registry cap (DoS prevention).
-            if state.registry.len() >= state.max_devices {
+            let locked_pubkey = if reg.signature.is_some() && !reg.pubkey.is_empty() {
+                Some(reg.pubkey.clone())
+            } else {
+                None
+            };
+            let (admitted, observed_len) = {
+                let _admission = lock_admission(&state.registry_admission);
+                let len = state.registry.len();
+                if len >= state.max_devices {
+                    (false, len)
+                } else {
+                    *my_id = Some(reg.device_id.clone());
+                    state.registry.insert(
+                        reg.device_id.clone(),
+                        DeviceEntry {
+                            tx: tx.clone(),
+                            pub_addr: reg.pub_addr.clone(),
+                            pub_port: reg.pub_port,
+                            locked_pubkey,
+                        },
+                    );
+                    (true, len)
+                }
+            };
+            if !admitted {
                 warn!(
                     "Registry full ({}/{}) — rejecting {}",
-                    state.registry.len(),
+                    observed_len,
                     state.max_devices,
                     reg.device_id
                 );
@@ -439,21 +473,6 @@ async fn process_rdv_msg(
                 "Register: {} pub={}",
                 reg.device_id,
                 reg.pub_addr.as_deref().unwrap_or("none")
-            );
-            *my_id = Some(reg.device_id.clone());
-            let locked_pubkey = if reg.signature.is_some() && !reg.pubkey.is_empty() {
-                Some(reg.pubkey.clone())
-            } else {
-                None
-            };
-            state.registry.insert(
-                reg.device_id.clone(),
-                DeviceEntry {
-                    tx: tx.clone(),
-                    pub_addr: reg.pub_addr,
-                    pub_port: reg.pub_port,
-                    locked_pubkey,
-                },
             );
             let _ = tx
                 .send(Msg::RegisterAck(RegisterAck {
@@ -488,10 +507,35 @@ async fn process_rdv_msg(
 
             match state.registry.get(&target) {
                 Some(entry) => {
-                    if state.relay_sessions.len() >= state.max_relay_sessions {
+                    // Create relay session token — 128 bits of OS-random entropy
+                    // encoded as lowercase hex (32 chars). UUID v4 only provides
+                    // 122 random bits; a raw random fill is strictly stronger.
+                    let raw: [u8; 16] = rand::thread_rng().gen();
+                    let token = raw.iter().fold(String::with_capacity(32), |mut s, b| {
+                        use std::fmt::Write;
+                        let _ = write!(s, "{b:02x}");
+                        s
+                    });
+                    let (admitted, observed_len) = {
+                        let _admission = lock_admission(&state.relay_session_admission);
+                        let len = state.relay_sessions.len();
+                        if len >= state.max_relay_sessions {
+                            (false, len)
+                        } else {
+                            state.relay_sessions.insert(
+                                token.clone(),
+                                RelaySlot {
+                                    host: None,
+                                    viewer: None,
+                                },
+                            );
+                            (true, len)
+                        }
+                    };
+                    if !admitted {
                         warn!(
                             "Relay sessions full ({}/{}) — rejecting Connect to {}",
-                            state.relay_sessions.len(),
+                            observed_len,
                             state.max_relay_sessions,
                             target
                         );
@@ -503,23 +547,6 @@ async fn process_rdv_msg(
                             .await;
                         return;
                     }
-
-                    // Create relay session token — 128 bits of OS-random entropy
-                    // encoded as lowercase hex (32 chars). UUID v4 only provides
-                    // 122 random bits; a raw random fill is strictly stronger.
-                    let raw: [u8; 16] = rand::thread_rng().gen();
-                    let token = raw.iter().fold(String::with_capacity(32), |mut s, b| {
-                        use std::fmt::Write;
-                        let _ = write!(s, "{b:02x}");
-                        s
-                    });
-                    state.relay_sessions.insert(
-                        token.clone(),
-                        RelaySlot {
-                            host: None,
-                            viewer: None,
-                        },
-                    );
 
                     // Reap the slot if neither peer ever claims it — otherwise
                     // every unanswered Connect leaks an entry forever.
