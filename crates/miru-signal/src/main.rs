@@ -488,6 +488,22 @@ async fn process_rdv_msg(
 
             match state.registry.get(&target) {
                 Some(entry) => {
+                    if state.relay_sessions.len() >= state.max_relay_sessions {
+                        warn!(
+                            "Relay sessions full ({}/{}) — rejecting Connect to {}",
+                            state.relay_sessions.len(),
+                            state.max_relay_sessions,
+                            target
+                        );
+                        let _ = tx
+                            .send(Msg::Error(miru_common::message::ErrorMsg {
+                                code: 503,
+                                message: "server at capacity".to_string(),
+                            }))
+                            .await;
+                        return;
+                    }
+
                     // Create relay session token — 128 bits of OS-random entropy
                     // encoded as lowercase hex (32 chars). UUID v4 only provides
                     // 122 random bits; a raw random fill is strictly stronger.
