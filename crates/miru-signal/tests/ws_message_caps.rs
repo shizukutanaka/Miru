@@ -21,8 +21,11 @@ impl Drop for ServerGuard {
 
 #[tokio::test]
 async fn rendezvous_oversize_websocket_message_is_cut_before_application_validation() {
-    let relay_port = 33417u16;
-    let rdv_port = 33415u16;
+    // Keep fixed test ports below Linux's default ephemeral range
+    // (32768–60999): an outbound WebSocket client port in TIME-WAIT otherwise
+    // intermittently prevents the child server from binding here.
+    let relay_port = 31717u16;
+    let rdv_port = 31715u16;
     let child = Command::new(env!("CARGO_BIN_EXE_miru-signal"))
         .env("MIRU_LOG", "error")
         .env("MIRU_RDV_PORT", rdv_port.to_string())
