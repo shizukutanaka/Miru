@@ -16,8 +16,8 @@ fn is_valid_png(data: &[u8]) -> bool {
 
 #[tokio::test]
 async fn screen_capture_returns_png() {
-    if std::env::var("DISPLAY").is_err() {
-        eprintln!("skip: $DISPLAY not set");
+    if !miru_capture::non_empty_unicode_env_present("DISPLAY") {
+        eprintln!("skip: no non-empty $DISPLAY");
         return;
     }
     let bridge = LocalBridge::new(0);

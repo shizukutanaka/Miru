@@ -258,7 +258,7 @@ async fn main() -> Result<()> {
                 .await
                 .context("RemoteBridge connect failed")?;
             Arc::new(rb)
-        } else if std::env::var("DISPLAY").is_ok() || force_local {
+        } else if miru_capture::non_empty_unicode_env_present("DISPLAY") || force_local {
             info!("LocalBridge: real capture/input on display {}", disp_idx);
             Arc::new(miru_mcp::local_bridge::LocalBridge::new(disp_idx))
         } else if allow_stub {

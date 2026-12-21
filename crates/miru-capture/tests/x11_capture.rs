@@ -1,7 +1,7 @@
 //! Real-display integration test — exercises X11Capturer (incl. the XRandR
 //! monitor enumeration) against an actual X server.
 //!
-//! Skips silently when `$DISPLAY` is unset so plain `cargo test` works on
+//! Skips silently when `$DISPLAY` is unset or empty so plain `cargo test` works on
 //! headless machines; CI runs it under Xvfb.
 
 #![cfg(target_os = "linux")]
@@ -9,13 +9,13 @@
 use miru_capture::{create_capturer, ScreenCapturer};
 
 fn have_display() -> bool {
-    std::env::var("DISPLAY").is_ok()
+    miru_capture::non_empty_unicode_env_present("DISPLAY")
 }
 
 #[test]
 fn enumerates_at_least_one_display() {
     if !have_display() {
-        eprintln!("skipped: no $DISPLAY");
+        eprintln!("skipped: no non-empty $DISPLAY");
         return;
     }
     let cap = create_capturer().expect("create capturer");
@@ -32,7 +32,7 @@ fn enumerates_at_least_one_display() {
 #[test]
 fn captures_frame_matching_selected_display() {
     if !have_display() {
-        eprintln!("skipped: no $DISPLAY");
+        eprintln!("skipped: no non-empty $DISPLAY");
         return;
     }
     let mut cap = create_capturer().expect("create capturer");
@@ -58,7 +58,7 @@ fn captures_frame_matching_selected_display() {
 #[test]
 fn out_of_range_display_rejected() {
     if !have_display() {
-        eprintln!("skipped: no $DISPLAY");
+        eprintln!("skipped: no non-empty $DISPLAY");
         return;
     }
     let mut cap = create_capturer().expect("create capturer");

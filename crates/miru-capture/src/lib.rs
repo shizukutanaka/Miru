@@ -13,6 +13,7 @@
 
 pub mod audio;
 pub mod display;
+mod env_presence;
 pub mod frame;
 
 #[cfg(target_os = "windows")]
@@ -38,6 +39,7 @@ pub mod platform {
 }
 
 use anyhow::Result;
+pub use env_presence::non_empty_unicode_env_present;
 pub use frame::RawFrame;
 use miru_common::message::DisplayInfo;
 
