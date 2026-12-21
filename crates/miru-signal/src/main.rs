@@ -88,6 +88,12 @@ const DEFAULT_MAX_RELAY_SESSIONS: usize = 5_000;
 /// prevents a single session from blocking the channel with a giant blob.
 const MAX_RELAY_MSG_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum reassembled rendezvous signaling message. Legitimate register /
+/// connect / offer JSON is orders of magnitude smaller; without a WebSocket-layer
+/// cap, axum would buffer up to its much larger transport default before the
+/// application's per-field validation ever ran.
+const MAX_RENDEZVOUS_MSG_BYTES: usize = 64 * 1024;
+
 /// Two-slot relay session — waits for both host and viewer to connect.
 struct RelaySlot {
     /// Raw byte sender for each side.
@@ -221,7 +227,9 @@ async fn rendezvous_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(s): State<AppState>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |sock| rendezvous_session(sock, s, peer.ip()))
+    ws.max_message_size(MAX_RENDEZVOUS_MSG_BYTES)
+        .max_frame_size(MAX_RENDEZVOUS_MSG_BYTES)
+        .on_upgrade(move |sock| rendezvous_session(sock, s, peer.ip()))
 }
 
 /// Interval between server-initiated WebSocket pings.
@@ -635,7 +643,9 @@ async fn relay_handler(
     Query(q): Query<RelayQuery>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |sock| relay_session(sock, q.token, q.role, state))
+    ws.max_message_size(MAX_RELAY_MSG_BYTES)
+        .max_frame_size(MAX_RELAY_MSG_BYTES)
+        .on_upgrade(move |sock| relay_session(sock, q.token, q.role, state))
 }
 
 async fn relay_session(sock: WebSocket, token: String, role: Option<String>, state: AppState) {
