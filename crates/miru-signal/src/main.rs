@@ -364,8 +364,8 @@ async fn process_rdv_msg(
             // This prevents an attacker from squatting another device's ID on
             // the signal server. Absent signatures are accepted with a warning
             // for backward compatibility; a future version will require them.
-            match miru_transport::signaling::verify_register_signature(&reg) {
-                Ok(true) => {} // verified — device owns the claimed pubkey
+            let proof_verified = match miru_transport::signaling::verify_register_signature(&reg) {
+                Ok(true) => true, // verified — device owns the claimed pubkey
                 Ok(false) => {
                     // Legacy client with no signature.
                     if state.require_signed_register {
@@ -390,6 +390,7 @@ async fn process_rdv_msg(
                         "Register: {} has no ownership proof (upgrade miru-host/miru-client)",
                         reg.device_id
                     );
+                    false
                 }
                 Err(e) => {
                     warn!("Register rejected: invalid ownership proof for {}: {}", reg.device_id, e);
@@ -401,7 +402,7 @@ async fn process_rdv_msg(
                         .await;
                     return;
                 }
-            }
+            };
             // If there's an existing identity-locked entry for this device_id,
             // require a valid signature for the same pubkey before allowing
             // overwrite. Without this, an unsigned client could hijack a
@@ -410,7 +411,7 @@ async fn process_rdv_msg(
                 if let Some(ref locked_pk) = existing.locked_pubkey {
                     // Existing entry is identity-locked — new registration must
                     // present a valid signature for the same pubkey.
-                    let valid_same_pk = reg.signature.is_some()
+                    let valid_same_pk = proof_verified
                         && !reg.pubkey.is_empty()
                         && reg.pubkey == *locked_pk;
                     if !valid_same_pk {
@@ -430,7 +431,7 @@ async fn process_rdv_msg(
                 }
             }
 
-            let locked_pubkey = if reg.signature.is_some() && !reg.pubkey.is_empty() {
+            let locked_pubkey = if proof_verified && !reg.pubkey.is_empty() {
                 Some(reg.pubkey.clone())
             } else {
                 None
