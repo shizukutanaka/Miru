@@ -45,15 +45,26 @@ struct FileReceive {
     name: String,
 }
 
-/// Resolve the directory where received files are saved.
-/// Priority: MIRU_FILE_TRANSFER_DIR → ~/Downloads/Miru
-fn file_transfer_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("MIRU_FILE_TRANSFER_DIR") {
-        return PathBuf::from(d);
-    }
+fn default_file_transfer_dir() -> PathBuf {
     dirs::download_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Miru")
+}
+
+/// Resolve the directory where received files are saved.
+/// Priority: non-empty MIRU_FILE_TRANSFER_DIR → ~/Downloads/Miru
+fn file_transfer_dir() -> PathBuf {
+    match std::env::var("MIRU_FILE_TRANSFER_DIR") {
+        Ok(d) if !d.is_empty() => PathBuf::from(d),
+        _ => default_file_transfer_dir(),
+    }
+}
+
+fn recording_dir_from_env() -> Option<PathBuf> {
+    match std::env::var("MIRU_RECORD_DIR") {
+        Ok(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => None,
+    }
 }
 
 /// Validate viewer QoS preferences against the protocol domain before they
@@ -552,11 +563,11 @@ async fn handle_viewer(relay_url: String, token: String, config: HostConfig) -> 
         };
 
     // Optional session recording (MIRU_RECORD_DIR=<dir> enables it).
-    let mut recorder: Option<SessionRecorder> = if let Ok(dir) = std::env::var("MIRU_RECORD_DIR") {
+    let mut recorder: Option<SessionRecorder> = if let Some(dir) = recording_dir_from_env() {
         let sid = result.session_id.to_string().replace('-', "");
-        match SessionRecorder::create(std::path::Path::new(&dir), &sid) {
+        match SessionRecorder::create(&dir, &sid) {
             Ok(r) => {
-                info!("Session recording enabled → {}", dir);
+                info!("Session recording enabled → {}", dir.display());
                 Some(r)
             }
             Err(e) => {
@@ -1018,6 +1029,77 @@ fn hash_file_streaming(path: &std::path::Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EnvRestore {
+        name: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                original: std::env::var_os(name),
+            }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn optional_path_env_matrix_is_explicit() {
+        let _file_restore = EnvRestore::new("MIRU_FILE_TRANSFER_DIR");
+        let _record_restore = EnvRestore::new("MIRU_RECORD_DIR");
+
+        std::env::remove_var("MIRU_FILE_TRANSFER_DIR");
+        assert_eq!(
+            file_transfer_dir(),
+            default_file_transfer_dir(),
+            "unset file dir"
+        );
+        std::env::set_var("MIRU_FILE_TRANSFER_DIR", "");
+        assert_eq!(
+            file_transfer_dir(),
+            default_file_transfer_dir(),
+            "empty file dir"
+        );
+        std::env::set_var("MIRU_FILE_TRANSFER_DIR", "   ");
+        assert_eq!(
+            file_transfer_dir(),
+            PathBuf::from("   "),
+            "whitespace file dir stays literal"
+        );
+        std::env::set_var("MIRU_FILE_TRANSFER_DIR", "/tmp/miru-files");
+        assert_eq!(
+            file_transfer_dir(),
+            PathBuf::from("/tmp/miru-files"),
+            "normal file dir"
+        );
+
+        std::env::remove_var("MIRU_RECORD_DIR");
+        assert!(recording_dir_from_env().is_none(), "unset record dir");
+        std::env::set_var("MIRU_RECORD_DIR", "");
+        assert!(recording_dir_from_env().is_none(), "empty record dir");
+        std::env::set_var("MIRU_RECORD_DIR", "   ");
+        assert_eq!(
+            recording_dir_from_env(),
+            Some(PathBuf::from("   ")),
+            "whitespace record dir stays literal"
+        );
+        std::env::set_var("MIRU_RECORD_DIR", "/tmp/miru-recordings");
+        assert_eq!(
+            recording_dir_from_env(),
+            Some(PathBuf::from("/tmp/miru-recordings")),
+            "normal record dir"
+        );
+    }
 
     #[test]
     fn valid_qos_hints_are_accepted() {
