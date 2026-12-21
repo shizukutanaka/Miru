@@ -41,6 +41,35 @@ where
     }
 }
 
+fn parse_boolean_env_value(name: &str, raw: &str) -> Result<bool> {
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    if raw == "1" || raw.eq_ignore_ascii_case("true") {
+        return Ok(true);
+    }
+    if raw == "0" || raw.eq_ignore_ascii_case("false") {
+        return Ok(false);
+    }
+    Err(anyhow::anyhow!(
+        "invalid boolean value for {name}={raw:?}; expected 1, true, 0, false, or empty"
+    ))
+}
+
+pub(crate) fn boolean_env_or_default(name: &str, default: bool) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(raw) => parse_boolean_env_value(name, &raw),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(anyhow::anyhow!("invalid non-Unicode value for {name}"))
+        }
+    }
+}
+
+fn require_pairing_confirm_from_env() -> Result<bool> {
+    boolean_env_or_default("MIRU_REQUIRE_PAIRING_CONFIRM", false)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Lightweight subcommand dispatch (no clap — zero-dep philosophy).
@@ -61,7 +90,7 @@ async fn main() -> Result<()> {
         return run_service_command(&args[2..]);
     }
 
-    let is_headless = headless::detect_headless();
+    let is_headless = headless::detect_headless()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             std::env::var("MIRU_LOG").unwrap_or_else(|_| "miru_host=debug,info".to_string()),
@@ -215,7 +244,7 @@ async fn main() -> Result<()> {
         identity,
         acl,
         config_dir,
-        require_pairing_confirm: std::env::var("MIRU_REQUIRE_PAIRING_CONFIRM").is_ok(),
+        require_pairing_confirm: require_pairing_confirm_from_env()?,
     };
     let result = session::run(device_id, signal_url, config).await;
 
@@ -601,6 +630,73 @@ mod tests {
         let result = numeric_env_or_default(name, 7u16);
         std::env::remove_var(name);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn boolean_value_matrix_is_explicit() {
+        for (raw, expected) in [
+            ("", false),
+            ("0", false),
+            ("false", false),
+            ("FALSE", false),
+            ("1", true),
+            ("true", true),
+            ("TRUE", true),
+        ] {
+            assert_eq!(
+                parse_boolean_env_value("MIRU_TEST_BOOL", raw).unwrap(),
+                expected,
+                "value {raw:?}"
+            );
+        }
+        for raw in ["yes", "on", "off", "2", " true", "false "] {
+            assert!(
+                parse_boolean_env_value("MIRU_TEST_BOOL", raw).is_err(),
+                "malformed value {raw:?} must not coerce to a boolean"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_boolean_env_is_an_error_not_the_default() {
+        let name = "MIRU_HOST_TEST_BOOLEAN_ENV";
+        std::env::set_var(name, "yes");
+        let result = boolean_env_or_default(name, false);
+        std::env::remove_var(name);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_boolean_env_uses_the_default() {
+        let name = "MIRU_HOST_TEST_MISSING_BOOLEAN_ENV";
+        std::env::remove_var(name);
+        assert!(!boolean_env_or_default(name, false).unwrap());
+    }
+
+    #[test]
+    fn pairing_confirm_switch_honors_explicit_false_forms() {
+        let name = "MIRU_REQUIRE_PAIRING_CONFIRM";
+        let original = std::env::var_os(name);
+        for (raw, expected) in [
+            ("", false),
+            ("0", false),
+            ("false", false),
+            ("1", true),
+            ("true", true),
+        ] {
+            std::env::set_var(name, raw);
+            assert_eq!(
+                require_pairing_confirm_from_env().unwrap(),
+                expected,
+                "value {raw:?}"
+            );
+        }
+        std::env::set_var(name, "yes");
+        assert!(require_pairing_confirm_from_env().is_err());
+        match original {
+            Some(v) => std::env::set_var(name, v),
+            None => std::env::remove_var(name),
+        }
     }
 
     #[cfg(feature = "agent")]
