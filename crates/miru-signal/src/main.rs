@@ -88,6 +88,12 @@ const DEFAULT_MAX_RELAY_SESSIONS: usize = 5_000;
 /// prevents a single session from blocking the channel with a giant blob.
 const MAX_RELAY_MSG_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum reassembled rendezvous signaling message. Legitimate register /
+/// connect / offer JSON is orders of magnitude smaller; without a WebSocket-layer
+/// cap, axum would buffer up to its much larger transport default before the
+/// application's per-field validation ever ran.
+const MAX_RENDEZVOUS_MSG_BYTES: usize = 64 * 1024;
+
 /// Two-slot relay session — waits for both host and viewer to connect.
 struct RelaySlot {
     /// Raw byte sender for each side.
@@ -102,23 +108,34 @@ fn lock_admission(mutex: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
     }
 }
 
+fn numeric_env_or_default<T>(name: &str, default: T) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .parse::<T>()
+            .map_err(|e| anyhow::anyhow!("invalid numeric value for {name}={raw:?}: {e}")),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(anyhow::anyhow!("invalid non-Unicode value for {name}"))
+        }
+    }
+}
+
 impl AppState {
-    fn new(relay_port: u16) -> Self {
-        let max_devices = std::env::var("MIRU_MAX_DEVICES")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_MAX_DEVICES);
-        let max_relay_sessions = std::env::var("MIRU_MAX_RELAY_SESSIONS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_MAX_RELAY_SESSIONS);
+    fn new(relay_port: u16) -> Result<Self> {
+        let max_devices = numeric_env_or_default("MIRU_MAX_DEVICES", DEFAULT_MAX_DEVICES)?;
+        let max_relay_sessions =
+            numeric_env_or_default("MIRU_MAX_RELAY_SESSIONS", DEFAULT_MAX_RELAY_SESSIONS)?;
         let public_host = std::env::var("MIRU_PUBLIC_HOST")
             .unwrap_or_else(|_| "localhost".to_string());
         let require_signed_register = std::env::var("MIRU_REQUIRE_SIGNED_REGISTER").is_ok();
         if require_signed_register {
             info!("MIRU_REQUIRE_SIGNED_REGISTER set — unsigned Register messages will be rejected");
         }
-        Self {
+        Ok(Self {
             registry: Arc::new(DashMap::new()),
             relay_sessions: Arc::new(DashMap::new()),
             registry_admission: Arc::new(Mutex::new(())),
@@ -129,7 +146,7 @@ impl AppState {
             relay_port,
             public_host,
             require_signed_register,
-        }
+        })
     }
 
     /// Returns true if the IP is within rate limit, false if it should be blocked.
@@ -169,11 +186,8 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let relay_port: u16 = std::env::var("MIRU_RELAY_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(21117);
-    let state = AppState::new(relay_port);
+    let relay_port: u16 = numeric_env_or_default("MIRU_RELAY_PORT", 21117)?;
+    let state = AppState::new(relay_port)?;
 
     let rdv = Router::new()
         .route("/ws", get(rendezvous_handler))
@@ -185,10 +199,7 @@ async fn main() -> Result<()> {
         .with_state(state.clone());
 
     // Ports are configurable via env for testing and multi-instance deployments.
-    let rdv_port: u16 = std::env::var("MIRU_RDV_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(21115);
+    let rdv_port: u16 = numeric_env_or_default("MIRU_RDV_PORT", 21115)?;
     let rdv_addr: SocketAddr = format!("0.0.0.0:{rdv_port}").parse()?;
     let relay_addr: SocketAddr = format!("0.0.0.0:{relay_port}").parse()?;
 
@@ -221,7 +232,9 @@ async fn rendezvous_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(s): State<AppState>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |sock| rendezvous_session(sock, s, peer.ip()))
+    ws.max_message_size(MAX_RENDEZVOUS_MSG_BYTES)
+        .max_frame_size(MAX_RENDEZVOUS_MSG_BYTES)
+        .on_upgrade(move |sock| rendezvous_session(sock, s, peer.ip()))
 }
 
 /// Interval between server-initiated WebSocket pings.
@@ -364,8 +377,8 @@ async fn process_rdv_msg(
             // This prevents an attacker from squatting another device's ID on
             // the signal server. Absent signatures are accepted with a warning
             // for backward compatibility; a future version will require them.
-            match miru_transport::signaling::verify_register_signature(&reg) {
-                Ok(true) => {} // verified — device owns the claimed pubkey
+            let proof_verified = match miru_transport::signaling::verify_register_signature(&reg) {
+                Ok(true) => true, // verified — device owns the claimed pubkey
                 Ok(false) => {
                     // Legacy client with no signature.
                     if state.require_signed_register {
@@ -390,6 +403,7 @@ async fn process_rdv_msg(
                         "Register: {} has no ownership proof (upgrade miru-host/miru-client)",
                         reg.device_id
                     );
+                    false
                 }
                 Err(e) => {
                     warn!("Register rejected: invalid ownership proof for {}: {}", reg.device_id, e);
@@ -401,7 +415,7 @@ async fn process_rdv_msg(
                         .await;
                     return;
                 }
-            }
+            };
             // If there's an existing identity-locked entry for this device_id,
             // require a valid signature for the same pubkey before allowing
             // overwrite. Without this, an unsigned client could hijack a
@@ -410,7 +424,7 @@ async fn process_rdv_msg(
                 if let Some(ref locked_pk) = existing.locked_pubkey {
                     // Existing entry is identity-locked — new registration must
                     // present a valid signature for the same pubkey.
-                    let valid_same_pk = reg.signature.is_some()
+                    let valid_same_pk = proof_verified
                         && !reg.pubkey.is_empty()
                         && reg.pubkey == *locked_pk;
                     if !valid_same_pk {
@@ -430,7 +444,7 @@ async fn process_rdv_msg(
                 }
             }
 
-            let locked_pubkey = if reg.signature.is_some() && !reg.pubkey.is_empty() {
+            let locked_pubkey = if proof_verified && !reg.pubkey.is_empty() {
                 Some(reg.pubkey.clone())
             } else {
                 None
@@ -634,7 +648,9 @@ async fn relay_handler(
     Query(q): Query<RelayQuery>,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |sock| relay_session(sock, q.token, q.role, state))
+    ws.max_message_size(MAX_RELAY_MSG_BYTES)
+        .max_frame_size(MAX_RELAY_MSG_BYTES)
+        .on_upgrade(move |sock| relay_session(sock, q.token, q.role, state))
 }
 
 async fn relay_session(sock: WebSocket, token: String, role: Option<String>, state: AppState) {
@@ -774,4 +790,25 @@ async fn relay_session(sock: WebSocket, token: String, role: Option<String>, sta
     // Cleanup
     state.relay_sessions.remove(&token);
     info!("Relay session {} ended", &token[..8.min(token.len())]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_numeric_env_is_an_error_not_the_default() {
+        let name = "MIRU_SIGNAL_TEST_NUMERIC_ENV";
+        std::env::set_var(name, "not-a-number");
+        let result = numeric_env_or_default(name, 7u16);
+        std::env::remove_var(name);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_numeric_env_uses_the_default() {
+        let name = "MIRU_SIGNAL_TEST_MISSING_NUMERIC_ENV";
+        std::env::remove_var(name);
+        assert_eq!(numeric_env_or_default(name, 7u16).unwrap(), 7);
+    }
 }

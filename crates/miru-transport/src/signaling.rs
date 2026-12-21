@@ -316,8 +316,13 @@ fn registration_signature_blob(
 pub fn verify_register_signature(reg: &miru_common::message::Register) -> Result<bool> {
     use ed25519_dalek::VerifyingKey;
 
-    let (Some(sig_b64), Some(ts)) = (&reg.signature, reg.signed_at_sec) else {
-        return Ok(false);
+    let (sig_b64, ts) = match (&reg.signature, reg.signed_at_sec) {
+        (None, None) => return Ok(false),
+        (Some(sig_b64), Some(ts)) => (sig_b64, ts),
+        // A half-present proof is malformed input, not a legacy unsigned
+        // registration. Misclassifying it as unsigned would let the presence
+        // of an unverified signature influence identity-lock decisions.
+        _ => anyhow::bail!("incomplete registration ownership proof"),
     };
 
     // Reject timestamps outside ±5 minutes to prevent replay.
@@ -436,5 +441,28 @@ mod tests {
         reg.signed_at_sec = None;
         assert!(!verify_register_signature(&reg)?);
         Ok(())
+    }
+
+    #[test]
+    fn incomplete_registration_proof_is_an_error_not_legacy_unsigned() {
+        for (signature, signed_at_sec) in [
+            (Some("not-a-proof".to_string()), None),
+            (None, Some(1_700_000_000)),
+        ] {
+            let reg = Register {
+                device_id: "partial-proof".to_string(),
+                pubkey: String::new(),
+                pub_addr: None,
+                pub_port: None,
+                signature,
+                signed_at_sec,
+            };
+            let err = verify_register_signature(&reg)
+                .expect_err("half-present ownership proof must be rejected as malformed");
+            assert!(
+                err.to_string().contains("incomplete registration ownership proof"),
+                "unexpected error: {err}"
+            );
+        }
     }
 }

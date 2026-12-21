@@ -180,20 +180,32 @@ impl BbrQos {
         // Smooth mode: viewer prefers FPS over bitrate — cap bitrate at 70% of BW.
         target = match self.hint_mode {
             HintMode::Quality => target.clamp(500, 50_000),
-            HintMode::Smooth => target.clamp(500, (self.bw_max_kbps as f32 * 0.7) as u32).max(500),
+            HintMode::Smooth => {
+                // The smooth-mode cap is 70% of measured bandwidth, but the
+                // protocol's global 500–50,000 kbps bounds still apply. Clamp
+                // the upper bound itself first: at low bandwidth an unclamped
+                // upper bound can be below the 500 kbps floor, which makes
+                // `clamp` panic; at high bandwidth it can exceed the documented
+                // 50 Mbps ceiling.
+                let smooth_cap = ((self.bw_max_kbps as f32 * 0.7) as u32).clamp(500, 50_000);
+                target.clamp(500, smooth_cap)
+            }
             HintMode::Balanced => target.clamp(500, 50_000),
         };
 
         // FPS adjusts gently — drop FPS first (drops bitrate need too) on high RTT.
         // Skip adjustment until we have real RTT data (rtt_min_us == u32::MAX means no samples).
         let fps_ceil = if self.hint_max_fps > 0 { self.hint_max_fps } else { 60 };
-        let fps_floor = if self.hint_mode == HintMode::Smooth { 30u8 } else { 15u8 };
+        // A mode-specific floor is a preference inside the viewer's hard cap,
+        // never a reason to exceed that cap.
+        let fps_floor = (if self.hint_mode == HintMode::Smooth { 30u8 } else { 15u8 }).min(fps_ceil);
         let target_fps = match self.rtt_min_us {
-            None => self.cur_fps.min(fps_ceil),
+            None => self.cur_fps,
             Some(rtt) if rtt > 100_000 => self.cur_fps.saturating_sub(5).max(fps_floor),
-            Some(rtt) if rtt < 30_000 && self.cur_fps < fps_ceil => (self.cur_fps + 5).min(fps_ceil),
-            _ => self.cur_fps.min(fps_ceil),
-        };
+            Some(rtt) if rtt < 30_000 && self.cur_fps < fps_ceil => self.cur_fps + 5,
+            _ => self.cur_fps,
+        }
+        .min(fps_ceil);
 
         let changed = target != self.cur_bitrate_kbps || target_fps != self.cur_fps;
         self.cur_bitrate_kbps = target;
@@ -337,5 +349,55 @@ mod tests {
         // What we CAN test: after startup, ProbeBw is entered (gain_idx cycles).
         // After Drain there must be at least one ProbeBw step.
         assert!(bbr.bitrate_kbps() >= 5000 || bbr.fps() <= 60);
+    }
+
+    #[test]
+    fn smooth_mode_low_bandwidth_does_not_panic_or_drop_below_bitrate_floor() {
+        let mut bbr = BbrQos::new(60, 5000);
+        bbr.apply_hint(&QosHint {
+            mode: "smooth".to_string(),
+            max_fps: 0,
+            min_quality: 0,
+        });
+        bbr.on_delivery(100);
+        bbr.last_adjust = Instant::now() - ADJUST_INTERVAL;
+        bbr.tick();
+        assert!(bbr.bitrate_kbps() >= 500);
+    }
+
+    #[test]
+    fn smooth_mode_bitrate_does_not_exceed_protocol_ceiling() {
+        let mut bbr = BbrQos::new(60, 5000);
+        bbr.apply_hint(&QosHint {
+            mode: "smooth".to_string(),
+            max_fps: 0,
+            min_quality: 0,
+        });
+        bbr.on_delivery(100_000);
+        bbr.last_adjust = Instant::now() - ADJUST_INTERVAL;
+        bbr.tick();
+        assert!(
+            bbr.bitrate_kbps() <= 50_000,
+            "smooth mode must stay within the documented 50 Mbps ceiling, got {} kbps",
+            bbr.bitrate_kbps()
+        );
+    }
+
+    #[test]
+    fn smooth_mode_fps_floor_does_not_override_viewer_hard_cap() {
+        let mut bbr = BbrQos::new(60, 5000);
+        bbr.apply_hint(&QosHint {
+            mode: "smooth".to_string(),
+            max_fps: 20,
+            min_quality: 0,
+        });
+        bbr.on_rtt(150_000);
+        bbr.last_adjust = Instant::now() - ADJUST_INTERVAL;
+        bbr.tick();
+        assert!(
+            bbr.fps() <= 20,
+            "viewer hard cap 20 must not be overridden by smooth-mode floor, got {}",
+            bbr.fps()
+        );
     }
 }

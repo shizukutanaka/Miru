@@ -65,10 +65,10 @@ impl SessionRecorder {
         #[cfg(not(unix))]
         let file = File::create(&path).with_context(|| format!("create {}", path.display()))?;
 
-        let max_bytes = std::env::var("MIRU_MAX_RECORDING_BYTES")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_MAX_RECORDING_BYTES);
+        let max_bytes = crate::numeric_env_or_default(
+            "MIRU_MAX_RECORDING_BYTES",
+            DEFAULT_MAX_RECORDING_BYTES,
+        )?;
 
         info!("Recording started: {} (limit {:.1} GiB)", path.display(), max_bytes as f64 / 1024.0 / 1024.0 / 1024.0);
 
