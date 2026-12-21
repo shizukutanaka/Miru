@@ -192,8 +192,8 @@ mod tests {
     use super::*;
 
     fn portal_present() -> bool {
-        std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some()
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            && std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
     }
 
     /// Without a session bus there is no portal, and the failure must be a
@@ -220,7 +220,7 @@ mod tests {
 
     fn pipewire_present() -> bool {
         std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| {
-            std::path::Path::new(&d).join("pipewire-0").exists()
+            !d.is_empty() && std::path::Path::new(&d).join("pipewire-0").exists()
         })
     }
 

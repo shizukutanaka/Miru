@@ -47,7 +47,8 @@ impl Default for HeadlessConfig {
 pub fn detect_headless() -> anyhow::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        Ok(std::env::var("DISPLAY").is_err() && std::env::var("WAYLAND_DISPLAY").is_err())
+        Ok(!miru_capture::non_empty_unicode_env_present("DISPLAY")
+            && !miru_capture::non_empty_unicode_env_present("WAYLAND_DISPLAY"))
     }
     #[cfg(target_os = "macos")]
     {
@@ -83,5 +84,56 @@ mod tests {
         let cfg = HeadlessConfig::default();
         assert!(!cfg.ipc_socket.is_empty());
         assert!(!cfg.launch_on_boot);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct EnvRestore {
+        name: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl EnvRestore {
+        fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                original: std::env::var_os(name),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_display_variables_count_as_no_display_environment() {
+        let _display_restore = EnvRestore::new("DISPLAY");
+        let _wayland_restore = EnvRestore::new("WAYLAND_DISPLAY");
+
+        std::env::remove_var("DISPLAY");
+        std::env::remove_var("WAYLAND_DISPLAY");
+        assert!(detect_headless().unwrap(), "unset display variables");
+
+        std::env::set_var("DISPLAY", "");
+        assert!(detect_headless().unwrap(), "empty DISPLAY");
+
+        std::env::remove_var("DISPLAY");
+        std::env::set_var("WAYLAND_DISPLAY", "");
+        assert!(detect_headless().unwrap(), "empty WAYLAND_DISPLAY");
+
+        std::env::set_var("WAYLAND_DISPLAY", "wayland-99");
+        assert!(!detect_headless().unwrap(), "non-empty WAYLAND_DISPLAY");
+
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::set_var("DISPLAY", ":99");
+        assert!(!detect_headless().unwrap(), "non-empty DISPLAY");
     }
 }

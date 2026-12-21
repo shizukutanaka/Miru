@@ -32,7 +32,7 @@ enum LinuxCapturerImpl {
 
 impl LinuxCapturer {
     pub fn new() -> Result<Self> {
-        let is_wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
+        let is_wayland = crate::non_empty_unicode_env_present("WAYLAND_DISPLAY");
 
         #[cfg(feature = "pipewire")]
         if is_wayland {
