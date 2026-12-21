@@ -348,6 +348,15 @@ fn run_audit_command(args: &[String]) -> Result<()> {
     }
 }
 
+/// Convert a CLI TTL in hours to seconds without overflowing. Token issuance
+/// applies the documented 15-minute security cap afterwards, so saturating the
+/// representation here does not widen the accepted TTL domain; it only prevents
+/// huge-but-parseable hour values from panicking (debug) or wrapping (release).
+#[cfg(feature = "agent")]
+fn ttl_hours_to_seconds(ttl_hours: u64) -> u64 {
+    ttl_hours.saturating_mul(3600)
+}
+
 /// `miru-host token issue [--cap <c1,c2,...>] [--ttl-hours N] [--label L]`
 /// Mints an agent capability token signed by this host's identity, for use in
 /// an MCP client config (`MIRU_AGENT_TOKEN`). Without `--cap`, issues the safe
@@ -425,11 +434,12 @@ fn run_token_command(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&config_dir)?;
     let identity = DeviceIdentity::load_or_create(&config_dir.join("identity"))?;
 
+    let requested_secs = ttl_hours_to_seconds(ttl_hours);
     let token = AgentToken::issue(
         &identity.signing_key,
         label,
         caps.clone(),
-        std::time::Duration::from_secs(ttl_hours * 3600),
+        std::time::Duration::from_secs(requested_secs),
         None,
     );
 
@@ -438,7 +448,6 @@ fn run_token_command(args: &[String]) -> Result<()> {
     cap_names.sort();
     // Use the actual TTL from the issued token — issue() clamps to MAX_TTL_SECS (15 min).
     let actual_ttl_secs = token.seconds_remaining();
-    let requested_secs = ttl_hours * 3600;
     eprintln!("Issued agent token:");
     eprintln!("  capabilities: {}", cap_names.join(", "));
     if actual_ttl_secs < requested_secs {
@@ -592,5 +601,12 @@ mod tests {
         let result = numeric_env_or_default(name, 7u16);
         std::env::remove_var(name);
         assert!(result.is_err());
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn huge_token_ttl_hours_saturate_before_the_security_cap() {
+        assert_eq!(ttl_hours_to_seconds(2), 7200);
+        assert_eq!(ttl_hours_to_seconds(u64::MAX), u64::MAX);
     }
 }

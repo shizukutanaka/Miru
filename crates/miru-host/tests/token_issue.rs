@@ -61,6 +61,37 @@ fn issued_token_verifies_against_host_identity() {
 }
 
 #[test]
+fn huge_ttl_hours_does_not_panic_and_remains_capped() {
+    use miru_agent::{token::MAX_TTL_SECS, AgentToken};
+    use miru_auth::DeviceIdentity;
+
+    let dir = std::env::temp_dir().join(format!("miru-tok-huge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_miru-host"))
+        .args(["token", "issue", "--cap", "screen_read", "--ttl-hours"])
+        .arg(u64::MAX.to_string())
+        .env("XDG_CONFIG_HOME", &dir)
+        .output()
+        .expect("run token issue with huge TTL");
+    assert!(
+        out.status.success(),
+        "huge TTL must not panic or wrap: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("capped from") && stderr.contains("max is 15min"),
+        "expected explicit TTL-cap output, got: {stderr}"
+    );
+
+    let token_str = String::from_utf8(out.stdout).unwrap();
+    let identity = DeviceIdentity::load_or_create(&dir.join("miru").join("identity")).unwrap();
+    let token = AgentToken::parse_and_verify(token_str.trim(), &identity.verifying_key).unwrap();
+    assert!(token.seconds_remaining() <= MAX_TTL_SECS);
+}
+
+#[test]
 fn default_token_excludes_dangerous_caps() {
     use miru_agent::{AgentToken, Capability};
     use miru_auth::DeviceIdentity;
