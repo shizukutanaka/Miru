@@ -64,6 +64,13 @@ fn validate_qos_hint(hint: &miru_common::message::QosHint) -> Result<()> {
     if !matches!(hint.mode.as_str(), "quality" | "balanced" | "smooth") {
         anyhow::bail!("QoS hint mode must be quality, balanced, or smooth");
     }
+    // The capture/encoder control plane is built around the documented 60 fps
+    // ceiling. `0` means "no viewer-imposed cap" per the wire schema, but any
+    // positive cap above the host ceiling must not be forwarded into the QoS
+    // controller (where it would be widened to u32 and disable the ceiling).
+    if hint.max_fps > 60 {
+        anyhow::bail!("QoS hint max_fps {} exceeds 0–60 range", hint.max_fps);
+    }
     if hint.min_quality > 100 {
         anyhow::bail!(
             "QoS hint min_quality {} exceeds 0–100 range",
@@ -1022,6 +1029,20 @@ mod tests {
             };
             assert!(validate_qos_hint(&hint).is_ok());
         }
+    }
+
+    #[test]
+    fn qos_hint_fps_above_host_protocol_ceiling_is_rejected() {
+        let hint = miru_common::message::QosHint {
+            mode: "balanced".to_string(),
+            max_fps: 61,
+            min_quality: 0,
+        };
+        let err = validate_qos_hint(&hint).expect_err("max_fps above 60 must fail");
+        assert!(
+            err.to_string().contains("0–60"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
