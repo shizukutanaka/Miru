@@ -124,6 +124,31 @@ where
     }
 }
 
+fn parse_boolean_env_value(name: &str, raw: &str) -> Result<bool> {
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    if raw == "1" || raw.eq_ignore_ascii_case("true") {
+        return Ok(true);
+    }
+    if raw == "0" || raw.eq_ignore_ascii_case("false") {
+        return Ok(false);
+    }
+    Err(anyhow::anyhow!(
+        "invalid boolean value for {name}={raw:?}; expected 1, true, 0, false, or empty"
+    ))
+}
+
+fn boolean_env_or_default(name: &str, default: bool) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(raw) => parse_boolean_env_value(name, &raw),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(anyhow::anyhow!("invalid non-Unicode value for {name}"))
+        }
+    }
+}
+
 impl AppState {
     fn new(relay_port: u16) -> Result<Self> {
         let max_devices = numeric_env_or_default("MIRU_MAX_DEVICES", DEFAULT_MAX_DEVICES)?;
@@ -131,7 +156,8 @@ impl AppState {
             numeric_env_or_default("MIRU_MAX_RELAY_SESSIONS", DEFAULT_MAX_RELAY_SESSIONS)?;
         let public_host = std::env::var("MIRU_PUBLIC_HOST")
             .unwrap_or_else(|_| "localhost".to_string());
-        let require_signed_register = std::env::var("MIRU_REQUIRE_SIGNED_REGISTER").is_ok();
+        let require_signed_register =
+            boolean_env_or_default("MIRU_REQUIRE_SIGNED_REGISTER", false)?;
         if require_signed_register {
             info!("MIRU_REQUIRE_SIGNED_REGISTER set — unsigned Register messages will be rejected");
         }
@@ -810,5 +836,69 @@ mod tests {
         let name = "MIRU_SIGNAL_TEST_MISSING_NUMERIC_ENV";
         std::env::remove_var(name);
         assert_eq!(numeric_env_or_default(name, 7u16).unwrap(), 7);
+    }
+
+    #[test]
+    fn boolean_value_matrix_is_explicit() {
+        for (raw, expected) in [
+            ("", false),
+            ("0", false),
+            ("false", false),
+            ("FALSE", false),
+            ("1", true),
+            ("true", true),
+            ("TRUE", true),
+        ] {
+            assert_eq!(
+                parse_boolean_env_value("MIRU_TEST_BOOL", raw).unwrap(),
+                expected,
+                "value {raw:?}"
+            );
+        }
+        for raw in ["yes", "on", "off", "2", " true", "false "] {
+            assert!(
+                parse_boolean_env_value("MIRU_TEST_BOOL", raw).is_err(),
+                "malformed value {raw:?} must not coerce to a boolean"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_boolean_env_is_an_error_not_the_default() {
+        let name = "MIRU_SIGNAL_TEST_BOOLEAN_ENV";
+        std::env::set_var(name, "yes");
+        let result = boolean_env_or_default(name, false);
+        std::env::remove_var(name);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_boolean_env_uses_the_default() {
+        let name = "MIRU_SIGNAL_TEST_MISSING_BOOLEAN_ENV";
+        std::env::remove_var(name);
+        assert!(!boolean_env_or_default(name, false).unwrap());
+    }
+
+    #[test]
+    fn signed_register_switch_honors_explicit_false_forms() {
+        let name = "MIRU_REQUIRE_SIGNED_REGISTER";
+        let original = std::env::var_os(name);
+        for (raw, expected) in [
+            ("", false),
+            ("0", false),
+            ("false", false),
+            ("1", true),
+            ("true", true),
+        ] {
+            std::env::set_var(name, raw);
+            let state = AppState::new(21117).unwrap();
+            assert_eq!(state.require_signed_register, expected, "value {raw:?}");
+        }
+        std::env::set_var(name, "yes");
+        assert!(AppState::new(21117).is_err());
+        match original {
+            Some(v) => std::env::set_var(name, v),
+            None => std::env::remove_var(name),
+        }
     }
 }

@@ -30,6 +30,31 @@ use miru_mcp::{
 use std::{path::PathBuf, sync::Arc};
 use tracing::{info, warn};
 
+fn parse_boolean_env_value(name: &str, raw: &str) -> Result<bool> {
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    if raw == "1" || raw.eq_ignore_ascii_case("true") {
+        return Ok(true);
+    }
+    if raw == "0" || raw.eq_ignore_ascii_case("false") {
+        return Ok(false);
+    }
+    Err(anyhow::anyhow!(
+        "invalid boolean value for {name}={raw:?}; expected 1, true, 0, false, or empty"
+    ))
+}
+
+fn boolean_env_or_default(name: &str, default: bool) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(raw) => parse_boolean_env_value(name, &raw),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(anyhow::anyhow!("invalid non-Unicode value for {name}"))
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "miru-mcp",
@@ -64,7 +89,8 @@ struct Args {
     /// In production, miru-mcp should be launched by an MCP-compatible AI
     /// client (Claude Desktop, Cursor, Codex, etc.). See
     /// `miru_mcp::parent_check::ALLOWED_PARENTS`.
-    /// Also honored via the MIRU_INSECURE_NO_PARENT_CHECK env var (any value).
+    /// Also honored via the MIRU_INSECURE_NO_PARENT_CHECK env var
+    /// (1/true enables; 0/false/empty disables).
     #[arg(long)]
     insecure_no_parent_check: bool,
 }
@@ -80,12 +106,10 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     // The dev-only parent-check bypass is honored from either the CLI flag or
-    // the env var (set to any non-empty value), avoiding clap's strict bool
-    // parsing of env values like "1".
+    // the env var. Parse it explicitly rather than treating mere presence as
+    // true: a safety bypass must not activate for MIRU_INSECURE_NO_PARENT_CHECK=0.
     let skip_parent_check = args.insecure_no_parent_check
-        || std::env::var("MIRU_INSECURE_NO_PARENT_CHECK")
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
+        || boolean_env_or_default("MIRU_INSECURE_NO_PARENT_CHECK", false)?;
 
     // Friendly guidance when no token is configured — the single most common
     // setup mistake. Point the user at exactly how to fix it.
@@ -221,6 +245,9 @@ async fn main() -> Result<()> {
         }
     };
 
+    let force_local = boolean_env_or_default("MIRU_FORCE_LOCAL", false)?;
+    let allow_stub = boolean_env_or_default("MIRU_ALLOW_STUB", false)?;
+
     let bridge: Arc<dyn HostBridge> =
         if let Some(ref host_id) = args.host_id {
             // Remote bridge: connect to the host via signal server + relay.
@@ -231,10 +258,10 @@ async fn main() -> Result<()> {
                 .await
                 .context("RemoteBridge connect failed")?;
             Arc::new(rb)
-        } else if std::env::var("DISPLAY").is_ok() || std::env::var("MIRU_FORCE_LOCAL").is_ok() {
+        } else if std::env::var("DISPLAY").is_ok() || force_local {
             info!("LocalBridge: real capture/input on display {}", disp_idx);
             Arc::new(miru_mcp::local_bridge::LocalBridge::new(disp_idx))
-        } else if std::env::var("MIRU_ALLOW_STUB").is_ok() {
+        } else if allow_stub {
             // Opt-in only: the stub returns fake data (1x1 PNG, no-op input),
             // which is useful for protocol testing but must never silently
             // masquerade as a real session.
@@ -369,5 +396,51 @@ fn sandbox_mcp(audit_path: &std::path::Path) {
             o.syscall_restricted
         ),
         Err(e) => tracing::warn!("MCP sandbox non-fatal: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boolean_value_matrix_is_explicit() {
+        for (raw, expected) in [
+            ("", false),
+            ("0", false),
+            ("false", false),
+            ("FALSE", false),
+            ("1", true),
+            ("true", true),
+            ("TRUE", true),
+        ] {
+            assert_eq!(
+                parse_boolean_env_value("MIRU_TEST_BOOL", raw).unwrap(),
+                expected,
+                "value {raw:?}"
+            );
+        }
+        for raw in ["yes", "on", "off", "2", " true", "false "] {
+            assert!(
+                parse_boolean_env_value("MIRU_TEST_BOOL", raw).is_err(),
+                "malformed value {raw:?} must not coerce to a boolean"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_boolean_env_is_an_error_not_the_default() {
+        let name = "MIRU_MCP_TEST_BOOLEAN_ENV";
+        std::env::set_var(name, "yes");
+        let result = boolean_env_or_default(name, false);
+        std::env::remove_var(name);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_boolean_env_uses_the_default() {
+        let name = "MIRU_MCP_TEST_MISSING_BOOLEAN_ENV";
+        std::env::remove_var(name);
+        assert!(!boolean_env_or_default(name, false).unwrap());
     }
 }

@@ -44,22 +44,22 @@ impl Default for HeadlessConfig {
 ///   - Linux: no $DISPLAY and no $WAYLAND_DISPLAY → headless
 ///   - Windows: SERVICES session id (0) or no console window
 ///   - macOS: launchd-managed (no controlling terminal)
-pub fn detect_headless() -> bool {
+pub fn detect_headless() -> anyhow::Result<bool> {
     #[cfg(target_os = "linux")]
     {
-        std::env::var("DISPLAY").is_err() && std::env::var("WAYLAND_DISPLAY").is_err()
+        Ok(std::env::var("DISPLAY").is_err() && std::env::var("WAYLAND_DISPLAY").is_err())
     }
     #[cfg(target_os = "macos")]
     {
         // launchctl-spawned processes have no controlling terminal
-        unsafe { libc::isatty(0) == 0 && libc::isatty(1) == 0 }
+        Ok(unsafe { libc::isatty(0) == 0 && libc::isatty(1) == 0 })
     }
     #[cfg(target_os = "windows")]
     {
         // Check if running as a service (session 0 isolation)
         use std::os::windows::ffi::OsStringExt;
         // Defer to env var; reliable detection requires winapi
-        std::env::var("MIRU_HEADLESS").is_ok()
+        crate::boolean_env_or_default("MIRU_HEADLESS", false)
     }
 }
 
