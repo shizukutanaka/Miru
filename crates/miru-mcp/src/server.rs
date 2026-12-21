@@ -130,7 +130,10 @@ impl McpServer {
     // ─── Tool implementations ────────────────────────────────────────────────
 
     async fn tool_screen_capture(&self, args: &Value) -> Result<Vec<Content>> {
-        let display_raw = args.get("display").and_then(|v| v.as_u64()).unwrap_or(0);
+        let display_raw = match args.get("display") {
+            None => 0,
+            Some(v) => v.as_u64().context("display must be a non-negative integer")?,
+        };
         if display_raw > u8::MAX as u64 {
             bail!("display index {display_raw} out of range (max {})", u8::MAX);
         }
@@ -144,10 +147,13 @@ impl McpServer {
 
         // Optional sub-region crop (normalized 0-1 coordinates).
         let png = if let Some(region) = args.get("region") {
-            let rx = region.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let ry = region.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-            let rw = region.get("width").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-            let rh = region.get("height").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            if !region.is_object() {
+                bail!("capture_screen: region must be an object");
+            }
+            let rx = optional_number(region, "x", 0.0)? as f32;
+            let ry = optional_number(region, "y", 0.0)? as f32;
+            let rw = optional_number(region, "width", 1.0)? as f32;
+            let rh = optional_number(region, "height", 1.0)? as f32;
             if !(0.0..=1.0).contains(&rx) || !(0.0..=1.0).contains(&ry)
                 || rw <= 0.0 || rh <= 0.0
                 || rx + rw > 1.0 + f32::EPSILON || ry + rh > 1.0 + f32::EPSILON
@@ -155,7 +161,7 @@ impl McpServer {
                 bail!("capture_screen: region coordinates out of [0,1] bounds");
             }
             crop_png_region(&png, rx, ry, rw, rh)
-                .unwrap_or(png) // on failure, fall back to full capture
+                .context("capture_screen: failed to crop host capture")?
         } else {
             png
         };
@@ -193,16 +199,8 @@ impl McpServer {
     }
 
     async fn tool_mouse_move(&self, args: &Value) -> Result<Vec<Content>> {
-        let x = (args
-            .get("x")
-            .and_then(|v| v.as_f64())
-            .context("x missing")? as f32)
-            .clamp(0.0, 1.0);
-        let y = (args
-            .get("y")
-            .and_then(|v| v.as_f64())
-            .context("y missing")? as f32)
-            .clamp(0.0, 1.0);
+        let x = required_unit_interval(args, "x")?;
+        let y = required_unit_interval(args, "y")?;
         self.gate(
             Capability::PointerMove,
             json!({"x": x, "y": y}),
@@ -219,29 +217,16 @@ impl McpServer {
     }
 
     async fn tool_mouse_click(&self, args: &Value) -> Result<Vec<Content>> {
-        let x = (args
-            .get("x")
-            .and_then(|v| v.as_f64())
-            .context("x missing")? as f32)
-            .clamp(0.0, 1.0);
-        let y = (args
-            .get("y")
-            .and_then(|v| v.as_f64())
-            .context("y missing")? as f32)
-            .clamp(0.0, 1.0);
-        let button_str = args
-            .get("button")
-            .and_then(|v| v.as_str())
-            .unwrap_or("left");
-        let double = args
-            .get("double")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let x = required_unit_interval(args, "x")?;
+        let y = required_unit_interval(args, "y")?;
+        let button_str = optional_str(args, "button", "left")?;
+        let double = optional_bool(args, "double", false)?;
 
         let button = match button_str {
+            "left" => MouseButton::Left,
             "right" => MouseButton::Right,
             "middle" => MouseButton::Middle,
-            _ => MouseButton::Left,
+            other => bail!("unknown mouse button: {other}"),
         };
 
         self.gate(
@@ -276,15 +261,10 @@ impl McpServer {
     }
 
     async fn tool_scroll(&self, args: &Value) -> Result<Vec<Content>> {
-        let dx = (args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32)
-            .clamp(-100.0, 100.0);
-        let dy = (args
-            .get("dy")
-            .and_then(|v| v.as_f64())
-            .context("dy missing")? as f32)
-            .clamp(-100.0, 100.0);
-        let x = (args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32).clamp(0.0, 1.0);
-        let y = (args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32).clamp(0.0, 1.0);
+        let dx = scroll_delta(optional_number(args, "dx", 0.0)?, "dx")?;
+        let dy = scroll_delta(required_number(args, "dy")?, "dy")?;
+        let x = optional_unit_interval(args, "x", 0.5)?;
+        let y = optional_unit_interval(args, "y", 0.5)?;
 
         self.gate(
             Capability::PointerMove, // scrolling reuses pointer cap
@@ -477,6 +457,65 @@ impl McpServer {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+fn required_number(args: &Value, key: &str) -> Result<f64> {
+    args.get(key)
+        .with_context(|| format!("{key} missing"))?
+        .as_f64()
+        .with_context(|| format!("{key} must be a number"))
+}
+
+fn optional_number(args: &Value, key: &str, default: f64) -> Result<f64> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .with_context(|| format!("{key} must be a number")),
+    }
+}
+
+fn unit_interval(value: f64, key: &str) -> Result<f32> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        bail!("{key} must be in the normalized 0–1 range");
+    }
+    Ok(value as f32)
+}
+
+fn required_unit_interval(args: &Value, key: &str) -> Result<f32> {
+    unit_interval(required_number(args, key)?, key)
+}
+
+fn optional_unit_interval(args: &Value, key: &str, default: f32) -> Result<f32> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(_) => unit_interval(required_number(args, key)?, key),
+    }
+}
+
+fn scroll_delta(value: f64, key: &str) -> Result<f32> {
+    if !value.is_finite() || !(-100.0..=100.0).contains(&value) {
+        bail!("{key} must be in the -100–100 range");
+    }
+    Ok(value as f32)
+}
+
+fn optional_str<'a>(args: &'a Value, key: &str, default: &'a str) -> Result<&'a str> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_str()
+            .with_context(|| format!("{key} must be a string")),
+    }
+}
+
+fn optional_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .with_context(|| format!("{key} must be a boolean")),
+    }
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -683,5 +722,167 @@ mod tests {
         assert_eq!(parse_key("Enter").unwrap(), 0x0D);
         assert_eq!(parse_key("F12").unwrap(), 0x7B);
         assert!(parse_key("Bogus").is_err());
+    }
+
+    struct RecordingBridge {
+        events: std::sync::Mutex<Vec<InputEvent>>,
+    }
+
+    impl RecordingBridge {
+        fn new() -> Self {
+            Self {
+                events: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostBridge for RecordingBridge {
+        async fn send_input(&self, evt: InputEvent) -> Result<()> {
+            self.events.lock().unwrap().push(evt);
+            Ok(())
+        }
+        async fn send_clipboard(&self, _: ClipboardSync) -> Result<()> {
+            Ok(())
+        }
+        async fn capture_screen(&self, _: u8) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+        async fn read_clipboard(&self) -> Result<String> {
+            Ok(String::new())
+        }
+        async fn open_url(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn status(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+    }
+
+    fn server_with_recording_bridge() -> (McpServer, Arc<RecordingBridge>) {
+        use ed25519_dalek::SigningKey;
+        use miru_agent::{audit::AuditLog, AgentSession};
+        use rand::rngs::OsRng;
+        use std::collections::HashSet;
+
+        let key = SigningKey::generate(&mut OsRng);
+        let caps: HashSet<Capability> = [
+            Capability::ScreenRead,
+            Capability::PointerMove,
+            Capability::PointerClick,
+        ]
+        .into_iter()
+        .collect();
+        let token = miru_agent::AgentToken::issue(
+            &key,
+            "input-validation-test",
+            caps,
+            std::time::Duration::from_secs(60),
+            None,
+        );
+        let path = std::env::temp_dir().join(format!(
+            "miru-mcp-input-validation-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let audit = Arc::new(AuditLog::open(&path).unwrap());
+        let confirm = Arc::new(|_: &miru_agent::ConfirmRequest| true);
+        let session = Arc::new(AgentSession::open(token, audit, confirm));
+        let bridge = Arc::new(RecordingBridge::new());
+        (McpServer::new(session, bridge.clone()), bridge)
+    }
+
+    async fn call_tool(
+        server: &McpServer,
+        name: &str,
+        arguments: Value,
+    ) -> crate::protocol::ToolCallResult {
+        server
+            .handle_tool_call(crate::protocol::ToolCallParams {
+                name: name.to_string(),
+                arguments,
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn mouse_move_outside_normalized_range_is_rejected_not_clamped() {
+        let (server, bridge) = server_with_recording_bridge();
+        let result = call_tool(&server, "miru_mouse_move", json!({"x": 2.0, "y": 0.5})).await;
+        assert!(
+            result.is_error,
+            "out-of-range coordinate must not be clamped into a real move"
+        );
+        assert!(bridge.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unknown_mouse_button_is_rejected_not_converted_to_left_click() {
+        let (server, bridge) = server_with_recording_bridge();
+        let result = call_tool(
+            &server,
+            "miru_mouse_click",
+            json!({"x": 0.5, "y": 0.5, "button": "rightt"}),
+        )
+        .await;
+        assert!(
+            result.is_error,
+            "unknown button must not silently become a left click"
+        );
+        assert!(bridge.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn display_with_wrong_json_type_is_rejected_not_treated_as_zero() {
+        let (server, _bridge) = server_with_recording_bridge();
+        let result = call_tool(&server, "miru_screen_capture", json!({"display": -1})).await;
+        assert!(
+            result.is_error,
+            "negative display index must not silently become display 0"
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_position_outside_normalized_range_is_rejected_not_clamped() {
+        let (server, bridge) = server_with_recording_bridge();
+        let result = call_tool(&server, "miru_scroll", json!({"dy": 1.0, "x": 1.5})).await;
+        assert!(
+            result.is_error,
+            "out-of-range scroll position must not be clamped"
+        );
+        assert!(bridge.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_object_capture_region_is_rejected_not_widened_to_full_capture() {
+        let (server, _bridge) = server_with_recording_bridge();
+        let result = call_tool(
+            &server,
+            "miru_screen_capture",
+            json!({"region": "center-of-screen"}),
+        )
+        .await;
+        assert!(
+            result.is_error,
+            "malformed region must not silently widen into a full-screen capture"
+        );
+    }
+
+    #[tokio::test]
+    async fn capture_crop_failure_is_an_error_not_widened_to_full_capture() {
+        let (server, _bridge) = server_with_recording_bridge();
+        let result = call_tool(
+            &server,
+            "miru_screen_capture",
+            json!({"region": {"x": 0.0, "y": 0.0, "width": 0.5, "height": 0.5}}),
+        )
+        .await;
+        assert!(
+            result.is_error,
+            "crop failure must not silently widen into a full-screen capture"
+        );
     }
 }
