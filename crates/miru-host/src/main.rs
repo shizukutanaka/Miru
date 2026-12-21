@@ -25,6 +25,22 @@ mod ui;
 
 use session::HostConfig;
 
+pub(crate) fn numeric_env_or_default<T>(name: &str, default: T) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .parse::<T>()
+            .map_err(|e| anyhow::anyhow!("invalid numeric value for {name}={raw:?}: {e}")),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(anyhow::anyhow!("invalid non-Unicode value for {name}"))
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Lightweight subcommand dispatch (no clap — zero-dep philosophy).
@@ -159,10 +175,7 @@ async fn main() -> Result<()> {
     // Start mDNS discovery — announce ourselves on the LAN and browse for peers.
     // Non-fatal: a LAN without multicast or a firewall blocking mDNS must not
     // prevent the signal-server flow from working.
-    let rdv_port: u16 = std::env::var("MIRU_RDV_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(21115);
+    let rdv_port: u16 = numeric_env_or_default("MIRU_RDV_PORT", 21115)?;
     let discovery = {
         use miru_constellation::{DeviceCapabilities, FormFactor};
         use miru_discovery::{Discovery, LocalAdvertisement};
@@ -366,7 +379,17 @@ fn run_token_command(args: &[String]) -> Result<()> {
                 i += 2;
             }
             "--ttl-hours" => {
-                ttl_hours = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(8);
+                let Some(raw) = args.get(i + 1) else {
+                    eprintln!("--ttl-hours requires a value");
+                    std::process::exit(2);
+                };
+                ttl_hours = match raw.parse() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("invalid --ttl-hours value {raw:?}: {e}");
+                        std::process::exit(2);
+                    }
+                };
                 i += 2;
             }
             "--label" => {
@@ -560,5 +583,14 @@ mod tests {
             "not-a-valid-id"
         );
         Ok(())
+    }
+
+    #[test]
+    fn malformed_numeric_env_is_an_error_not_the_default() {
+        let name = "MIRU_HOST_TEST_NUMERIC_ENV";
+        std::env::set_var(name, "not-a-number");
+        let result = numeric_env_or_default(name, 7u16);
+        std::env::remove_var(name);
+        assert!(result.is_err());
     }
 }

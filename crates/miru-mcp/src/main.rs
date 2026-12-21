@@ -211,10 +211,15 @@ async fn main() -> Result<()> {
 
     // Connect to host. v0.1 uses a stub bridge; the real bridge is wired in
     // host_bridge.rs by miru-host.
-    let disp_idx: u8 = std::env::var("MIRU_DISPLAY_IDX")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let disp_idx: u8 = match std::env::var("MIRU_DISPLAY_IDX") {
+        Ok(raw) => raw
+            .parse()
+            .with_context(|| format!("invalid numeric value for MIRU_DISPLAY_IDX={raw:?}"))?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("invalid non-Unicode value for MIRU_DISPLAY_IDX")
+        }
+    };
 
     let bridge: Arc<dyn HostBridge> =
         if let Some(ref host_id) = args.host_id {
