@@ -167,7 +167,14 @@ impl AudioDecoder {
     }
 
     pub fn decode(&mut self, frame: &AudioFrame) -> Result<Vec<f32>> {
-        let n = self.layout.channels() as usize;
+        let expected_channels = self.layout.channels();
+        if frame.channels != expected_channels {
+            bail!(
+                "audio channel layout mismatch: decoder expects {expected_channels} channels, frame declares {}",
+                frame.channels
+            );
+        }
+        let n = expected_channels as usize;
 
         if matches!(self.layout, Layout::Mono | Layout::Stereo) {
             let mut out = vec![0.0f32; FRAME_SIZE * n];
@@ -243,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn stereo_encode_decode_roundtrip() {
+    fn decoder_enforces_layout_contract() {
         let mut enc = AudioEncoder::new(Layout::Stereo, 64).unwrap();
         let mut dec = AudioDecoder::new(Layout::Stereo).unwrap();
         // Generate 20ms of silence
@@ -252,5 +259,51 @@ mod tests {
         assert_eq!(frames.len(), 1);
         let out = dec.decode(&frames[0]).unwrap();
         assert_eq!(out.len(), FRAME_SIZE * 2);
+
+        let layouts = [
+            Layout::Mono,
+            Layout::Stereo,
+            Layout::Surround51,
+            Layout::Surround71,
+        ];
+        let mut encoded = Vec::new();
+        for layout in layouts {
+            let mut enc = AudioEncoder::new(layout, 64).unwrap();
+            let samples = vec![0.0f32; FRAME_SIZE * layout.channels() as usize];
+            let frames = enc.encode(&samples).unwrap();
+            assert_eq!(frames.len(), 1);
+            encoded.push((layout, frames[0].clone()));
+        }
+
+        let mut silently_accepted = Vec::new();
+        for (decoder_layout, _) in &encoded {
+            for (frame_layout, frame) in &encoded {
+                if decoder_layout == frame_layout {
+                    continue;
+                }
+                let mut dec = AudioDecoder::new(*decoder_layout).unwrap();
+                if dec.decode(frame).is_ok() {
+                    silently_accepted.push((*decoder_layout, *frame_layout));
+                }
+            }
+        }
+        assert_eq!(
+            silently_accepted,
+            Vec::new(),
+            "frames whose wire layout differs from the decoder layout must not be reinterpreted silently"
+        );
+
+        let stereo_frame = &encoded[1].1;
+        let mono_frame = &encoded[0].1;
+        let mut dec = AudioDecoder::new(Layout::Stereo).unwrap();
+        assert!(dec.decode(stereo_frame).is_ok());
+        let err = dec
+            .decode(mono_frame)
+            .expect_err("midstream layout change must be rejected");
+        assert!(
+            err.to_string().contains("audio channel layout mismatch"),
+            "unexpected error: {err}"
+        );
+        assert!(dec.decode(stereo_frame).is_ok());
     }
 }
