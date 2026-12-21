@@ -112,6 +112,9 @@ impl McpServer {
     }
 
     async fn dispatch(&self, name: &str, args: &Value) -> Result<Vec<Content>> {
+        if !args.is_object() {
+            bail!("tool call arguments must be a JSON object");
+        }
         match name {
             "miru_screen_capture" => self.tool_screen_capture(args).await,
             "miru_mouse_move" => self.tool_mouse_move(args).await,
@@ -326,7 +329,7 @@ impl McpServer {
             bail!("key_combo: too many tokens ({} > 10 max)", parts.len());
         }
         let mut modifiers = 0u8;
-        let mut key_str = "";
+        let mut key_str: Option<&str> = None;
         // Physical modifier keys, in press order. A chord CANNOT be expressed
         // by the `modifiers` bitmask alone: only the macOS backend reads it
         // (as CGEventFlags); the Linux and Windows backends ignore the field
@@ -351,9 +354,15 @@ impl McpServer {
                     modifiers |= 0x08;
                     mod_codes.push("MetaLeft");
                 }
-                _ => key_str = p,
+                _ => {
+                    if key_str.is_some() {
+                        bail!("key_combo: expected exactly one non-modifier key");
+                    }
+                    key_str = Some(*p);
+                }
             }
         }
+        let key_str = key_str.context("key_combo: missing non-modifier key")?;
         let key = parse_key(key_str)?;
         let key_code = parse_key_code(key_str);
 
@@ -770,6 +779,7 @@ mod tests {
             Capability::ScreenRead,
             Capability::PointerMove,
             Capability::PointerClick,
+            Capability::KeyCombo,
         ]
         .into_iter()
         .collect();
@@ -806,6 +816,41 @@ mod tests {
                 arguments,
             })
             .await
+    }
+
+    #[tokio::test]
+    async fn non_object_arguments_are_rejected_before_optional_defaults() {
+        let (server, _bridge) = server_with_recording_bridge();
+        for arguments in [Value::Null, json!([]), json!("center-of-screen")] {
+            let result = call_tool(&server, "miru_screen_capture", arguments.clone()).await;
+            assert!(
+                result.is_error,
+                "arguments={arguments} must not silently become the default capture"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn single_non_modifier_key_combo_is_accepted() {
+        let (server, bridge) = server_with_recording_bridge();
+        let result = call_tool(&server, "miru_key_combo", json!({"combo": "Ctrl+C"})).await;
+        assert!(
+            !result.is_error,
+            "valid chord rejected: {:?}",
+            result.content
+        );
+        assert_eq!(bridge.events.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn multiple_non_modifier_keys_are_rejected_not_last_one_wins() {
+        let (server, bridge) = server_with_recording_bridge();
+        let result = call_tool(&server, "miru_key_combo", json!({"combo": "Ctrl+A+B"})).await;
+        assert!(
+            result.is_error,
+            "a malformed chord must not silently become Ctrl+B"
+        );
+        assert!(bridge.events.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
