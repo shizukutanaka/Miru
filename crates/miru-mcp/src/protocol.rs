@@ -115,8 +115,29 @@ pub struct ToolListResult {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolCallParams {
     pub name: String,
-    #[serde(default)]
+    #[serde(
+        default = "empty_arguments",
+        deserialize_with = "deserialize_object_arguments"
+    )]
     pub arguments: Value,
+}
+
+fn empty_arguments() -> Value {
+    Value::Object(Default::default())
+}
+
+fn deserialize_object_arguments<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            "tool call arguments must be a JSON object",
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -152,4 +173,34 @@ pub mod errors {
     pub const TOOL_DENIED: i32 = -32001;
     /// MCP-specific: agent token expired or invalid.
     pub const TOKEN_INVALID: i32 = -32002;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_arguments_deserialize_as_an_empty_object() {
+        let params: ToolCallParams = serde_json::from_str(r#"{"name":"miru_status"}"#).unwrap();
+        assert_eq!(params.arguments, serde_json::json!({}));
+    }
+
+    #[test]
+    fn object_arguments_are_accepted() {
+        let params: ToolCallParams =
+            serde_json::from_str(r#"{"name":"miru_mouse_move","arguments":{"x":0.5,"y":0.5}}"#)
+                .unwrap();
+        assert_eq!(params.arguments["x"], serde_json::json!(0.5));
+    }
+
+    #[test]
+    fn non_object_arguments_are_rejected_at_the_wire_boundary() {
+        for arguments in ["null", "[]", r#""center-of-screen""#, "0", "true"] {
+            let raw = format!(r#"{{"name":"miru_screen_capture","arguments":{arguments}}}"#);
+            assert!(
+                serde_json::from_str::<ToolCallParams>(&raw).is_err(),
+                "arguments={arguments} must not deserialize as an empty object"
+            );
+        }
+    }
 }
