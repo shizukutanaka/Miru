@@ -149,13 +149,19 @@ fn boolean_env_or_default(name: &str, default: bool) -> Result<bool> {
     }
 }
 
+fn non_empty_string_env_or_default(name: &str, default: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
 impl AppState {
     fn new(relay_port: u16) -> Result<Self> {
         let max_devices = numeric_env_or_default("MIRU_MAX_DEVICES", DEFAULT_MAX_DEVICES)?;
         let max_relay_sessions =
             numeric_env_or_default("MIRU_MAX_RELAY_SESSIONS", DEFAULT_MAX_RELAY_SESSIONS)?;
-        let public_host = std::env::var("MIRU_PUBLIC_HOST")
-            .unwrap_or_else(|_| "localhost".to_string());
+        let public_host = non_empty_string_env_or_default("MIRU_PUBLIC_HOST", "localhost");
         let require_signed_register =
             boolean_env_or_default("MIRU_REQUIRE_SIGNED_REGISTER", false)?;
         if require_signed_register {
@@ -821,6 +827,59 @@ async fn relay_session(sock: WebSocket, token: String, role: Option<String>, sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct EnvRestore {
+        name: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                original: std::env::var_os(name),
+            }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.original {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn public_host_empty_value_uses_the_default() {
+        let _restore = EnvRestore::new("MIRU_PUBLIC_HOST");
+
+        std::env::remove_var("MIRU_PUBLIC_HOST");
+        assert_eq!(
+            non_empty_string_env_or_default("MIRU_PUBLIC_HOST", "localhost"),
+            "localhost",
+            "unset"
+        );
+        std::env::set_var("MIRU_PUBLIC_HOST", "");
+        assert_eq!(
+            non_empty_string_env_or_default("MIRU_PUBLIC_HOST", "localhost"),
+            "localhost",
+            "empty"
+        );
+        std::env::set_var("MIRU_PUBLIC_HOST", "   ");
+        assert_eq!(
+            non_empty_string_env_or_default("MIRU_PUBLIC_HOST", "localhost"),
+            "   ",
+            "whitespace stays literal"
+        );
+        std::env::set_var("MIRU_PUBLIC_HOST", "signal.example.test");
+        assert_eq!(
+            non_empty_string_env_or_default("MIRU_PUBLIC_HOST", "localhost"),
+            "signal.example.test",
+            "normal value"
+        );
+    }
 
     #[test]
     fn malformed_numeric_env_is_an_error_not_the_default() {
