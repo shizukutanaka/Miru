@@ -462,7 +462,7 @@ async fn process_rdv_msg(
             let (admitted, observed_len) = {
                 let _admission = lock_admission(&state.registry_admission);
                 let len = state.registry.len();
-                if len >= state.max_devices {
+                if len >= state.max_devices && !state.registry.contains_key(&reg.device_id) {
                     (false, len)
                 } else {
                     *my_id = Some(reg.device_id.clone());
