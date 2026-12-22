@@ -6,6 +6,7 @@
 pub mod backoff;
 pub mod display_map;
 pub mod codec;
+pub mod env;
 pub mod crypto;
 pub mod error;
 pub mod message;
