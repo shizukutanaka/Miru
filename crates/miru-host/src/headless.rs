@@ -60,7 +60,7 @@ pub fn detect_headless() -> anyhow::Result<bool> {
         // Check if running as a service (session 0 isolation)
         use std::os::windows::ffi::OsStringExt;
         // Defer to env var; reliable detection requires winapi
-        crate::boolean_env_or_default("MIRU_HEADLESS", false)
+        miru_common::env::boolean_env_or_default("MIRU_HEADLESS", false)
     }
 }
 

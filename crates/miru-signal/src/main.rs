@@ -16,6 +16,9 @@ use axum::{
     Router,
 };
 use dashmap::DashMap;
+use miru_common::env::boolean_env_or_default;
+#[cfg(test)]
+use miru_common::env::parse_boolean_env_value;
 use miru_common::message::{ConnectAck, Msg, RegisterAck, RelayOffer};
 use serde::Deserialize;
 use std::{net::{IpAddr, SocketAddr}, sync::{Arc, Mutex}, time::{Duration, Instant}};
@@ -117,31 +120,6 @@ where
         Ok(raw) => raw
             .parse::<T>()
             .map_err(|e| anyhow::anyhow!("invalid numeric value for {name}={raw:?}: {e}")),
-        Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(anyhow::anyhow!("invalid non-Unicode value for {name}"))
-        }
-    }
-}
-
-fn parse_boolean_env_value(name: &str, raw: &str) -> Result<bool> {
-    if raw.is_empty() {
-        return Ok(false);
-    }
-    if raw == "1" || raw.eq_ignore_ascii_case("true") {
-        return Ok(true);
-    }
-    if raw == "0" || raw.eq_ignore_ascii_case("false") {
-        return Ok(false);
-    }
-    Err(anyhow::anyhow!(
-        "invalid boolean value for {name}={raw:?}; expected 1, true, 0, false, or empty"
-    ))
-}
-
-fn boolean_env_or_default(name: &str, default: bool) -> Result<bool> {
-    match std::env::var(name) {
-        Ok(raw) => parse_boolean_env_value(name, &raw),
         Err(std::env::VarError::NotPresent) => Ok(default),
         Err(std::env::VarError::NotUnicode(_)) => {
             Err(anyhow::anyhow!("invalid non-Unicode value for {name}"))
