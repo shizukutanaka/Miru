@@ -302,10 +302,20 @@ async fn rendezvous_session(mut sock: WebSocket, state: AppState, peer_ip: IpAdd
         }
     }
 
-    // Cleanup on disconnect
+    // Cleanup on disconnect. Registration is replacement: a newer connection
+    // may have re-registered this device_id while this session was still open,
+    // swapping the entry to the new connection's sender. Remove the entry only
+    // when it still belongs to this connection — `remove_if` evaluates the
+    // guard under the shard lock, so the identity check and the removal are
+    // atomic and a stale cleanup cannot erase the live registration.
     if let Some(id) = my_id {
-        state.registry.remove(&id);
-        info!("Device {} disconnected", id);
+        if state
+            .registry
+            .remove_if(&id, |_, entry| entry.tx.same_channel(&tx))
+            .is_some()
+        {
+            info!("Device {} disconnected", id);
+        }
     }
 }
 
